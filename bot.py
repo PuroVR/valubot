@@ -1,4 +1,5 @@
 import os
+import re
 import io
 import json
 import sqlite3
@@ -18,14 +19,24 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.26"
+BOT_VERSION = "v2.29"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.guilds = True
 intents.members = True
-bot = commands.Bot(command_prefix="!", intents=intents)
+
+class ValUBot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="!", intents=intents)
+
+    async def setup_hook(self):
+        # Register persistent views so buttons work across restarts
+        self.add_view(PublicTradeVotingView(sub_id=0))
+        self.add_view(TradeTicketView(creator_id=0, target_id=0))
+
+bot = ValUBot()
 
 # Optional: Paste your Bloxlink API key here to verify Roblox accounts via API (leave empty to skip)
 BLOXLINK_API_KEY = ""
@@ -62,6 +73,13 @@ c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings
              (guild_id INTEGER PRIMARY KEY, pub_channel_id INTEGER, priv_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS trade_submissions 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, submitter_id INTEGER, submitter_name TEXT, image_url TEXT, status TEXT, weight REAL)''')
+
+try:
+    c.execute("ALTER TABLE trade_submissions ADD COLUMN created_at TEXT")
+    conn.commit()
+except sqlite3.OperationalError:
+    pass
+
 c.execute('''CREATE TABLE IF NOT EXISTS votes 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, sub_id INTEGER, user_id INTEGER, skin_name TEXT, vote_type TEXT, impact_value REAL)''')
 
@@ -325,7 +343,28 @@ async def update_valuelist_board(guild: discord.Guild):
             categories[cat_name].append(f"**{name.title()}** — Voted: `{voted_val}` | Set: `{set_val}` | Demand: `{demand}`")
 
         for cat_name, items in categories.items():
-            embed.add_field(name=f"📁 {cat_name}", value="\n".join(items), inline=False)
+            current_chunk = []
+            current_length = 0
+            chunk_index = 1
+            
+            for item in items:
+                line_len = len(item) + 1
+                if current_length + line_len > 1000:
+                    field_title = f"📁 {cat_name} (Part {chunk_index})" if chunk_index > 1 or len(current_chunk) < len(items) else f"📁 {cat_name}"
+                    if chunk_index == 1:
+                        field_title = f"📁 {cat_name} (Part 1)"
+                    
+                    embed.add_field(name=field_title, value="\n".join(current_chunk), inline=False)
+                    current_chunk = [item]
+                    current_length = line_len
+                    chunk_index += 1
+                else:
+                    current_chunk.append(item)
+                    current_length += line_len
+
+            if current_chunk:
+                field_title = f"📁 {cat_name} (Part {chunk_index})" if chunk_index > 1 else f"📁 {cat_name}"
+                embed.add_field(name=field_title, value="\n".join(current_chunk), inline=False)
 
     embed.set_footer(text="Updates automatically every 5 minutes")
 
@@ -333,7 +372,7 @@ async def update_valuelist_board(guild: discord.Guild):
         if message_id:
             try:
                 msg = await channel.fetch_message(message_id)
-                await msg.edit(embed=embed)
+                await msg.edit(embed=embed, view=None)
                 return
             except discord.NotFound:
                 pass
@@ -363,7 +402,7 @@ async def on_ready():
         periodic_value_list_update.start()
     print(f"Logged in as {bot.user} | ValU Bot ({BOT_VERSION})! Synced to {len(GUILD_IDS)} server(s).")
 
-# --- TRADE TICKET VIEW ---
+# --- INTERACTIVE VIEWS ---
 class TradeTicketView(discord.ui.View):
     def __init__(self, creator_id: int, target_id: int):
         super().__init__(timeout=None)
@@ -372,7 +411,12 @@ class TradeTicketView(discord.ui.View):
 
     @discord.ui.button(label="Cancel / Close Trade", style=discord.ButtonStyle.red, emoji="🔒", custom_id="close_trade")
     async def close_trade(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id not in [self.creator_id, self.target_id] and not interaction.user.guild_permissions.manage_channels:
+        c.execute("SELECT user1_id, user2_id FROM active_trades WHERE channel_id = ?", (interaction.channel.id,))
+        row = c.fetchone()
+        u1 = row[0] if row else self.creator_id
+        u2 = row[1] if row else self.target_id
+
+        if interaction.user.id not in [u1, u2] and not interaction.user.guild_permissions.manage_messages:
             await interaction.response.send_message("❌ Only the participants or a moderator can close this trade channel.", ephemeral=True)
             return
         
@@ -381,6 +425,334 @@ class TradeTicketView(discord.ui.View):
         await interaction.response.send_message("🔒 Closing trade channel in 5 seconds...", ephemeral=True)
         await asyncio.sleep(5)
         await interaction.channel.delete()
+
+class ADView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.accepts = set()
+        self.fairs = set()
+        self.declines = set()
+
+    async def update_labels(self, inter: discord.Interaction):
+        for child in self.children:
+            if child.custom_id == "accept":
+                child.label = f"🟢 Accept ({len(self.accepts)})"
+            elif child.custom_id == "fair":
+                child.label = f"🟡 Fair ({len(self.fairs)})"
+            elif child.custom_id == "decline":
+                child.label = f"🔴 Decline ({len(self.declines)})"
+        await inter.message.edit(view=self)
+
+    @discord.ui.button(label="🟢 Accept (0)", style=discord.ButtonStyle.secondary, custom_id="accept")
+    async def accept_btn(self, inter: discord.Interaction, button: discord.ui.Button):
+        uid = inter.user.id
+        self.fairs.discard(uid)
+        self.declines.discard(uid)
+        if uid in self.accepts:
+            self.accepts.remove(uid)
+            await inter.response.send_message("Removed your **Accept** vote.", ephemeral=True)
+        else:
+            self.accepts.add(uid)
+            await inter.response.send_message("Voted **Accept**!", ephemeral=True)
+        await self.update_labels(inter)
+
+    @discord.ui.button(label="🟡 Fair (0)", style=discord.ButtonStyle.secondary, custom_id="fair")
+    async def fair_btn(self, inter: discord.Interaction, button: discord.ui.Button):
+        uid = inter.user.id
+        self.accepts.discard(uid)
+        self.declines.discard(uid)
+        if uid in self.fairs:
+            self.fairs.remove(uid)
+            await inter.response.send_message("Removed your **Fair** vote.", ephemeral=True)
+        else:
+            self.fairs.add(uid)
+            await inter.response.send_message("Voted **Fair**!", ephemeral=True)
+        await self.update_labels(inter)
+
+    @discord.ui.button(label="🔴 Decline (0)", style=discord.ButtonStyle.secondary, custom_id="decline")
+    async def decline_btn(self, inter: discord.Interaction, button: discord.ui.Button):
+        uid = inter.user.id
+        self.accepts.discard(uid)
+        self.fairs.discard(uid)
+        if uid in self.declines:
+            self.declines.remove(uid)
+            await inter.response.send_message("Removed your **Decline** vote.", ephemeral=True)
+        else:
+            self.declines.add(uid)
+            await inter.response.send_message("Voted **Decline**!", ephemeral=True)
+        await self.update_labels(inter)
+
+def extract_sub_id_from_message(message: discord.Message) -> int:
+    """Extracts the submission ID from a message's embed title if available."""
+    if message.embeds and message.embeds[0].title:
+        match = re.search(r"#(\d+)", message.embeds[0].title)
+        if match:
+            return int(match.group(1))
+    return 0
+
+class SkinSelectModal(discord.ui.Modal, title="Endorse Item Value"):
+    skin_input = discord.ui.TextInput(label="Which item/skin are you endorsing?", placeholder="e.g. T-Rex")
+
+    def __init__(self, vote_type: str, sub_id: int):
+        super().__init__()
+        self.vote_type = vote_type
+        self.sub_id = sub_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.sub_id <= 0:
+            await interaction.response.send_message("❌ This post is from an older bot version! Ask a moderator to run `/resend` on it.", ephemeral=True)
+            return
+
+        impact = get_user_vote_impact(interaction.guild, interaction.user)
+        if impact <= 0.0:
+            await interaction.response.send_message("❌ You do not have a role with voting permissions to impact values.", ephemeral=True)
+            return
+
+        c.execute("SELECT submitter_id, status, weight FROM trade_submissions WHERE id = ?", (self.sub_id,))
+        sub_row = c.fetchone()
+        if not sub_row:
+            await interaction.response.send_message("❌ Submission no longer exists.", ephemeral=True)
+            return
+        
+        submitter_id, status, sub_weight = sub_row
+        if interaction.user.id == submitter_id:
+            await interaction.response.send_message("❌ You cannot vote on your own trade submission!", ephemeral=True)
+            return
+        if status == "Voided":
+            await interaction.response.send_message("❌ This submission has been voided by moderators.", ephemeral=True)
+            return
+
+        resolved_skin, ambiguous_list = resolve_skin(self.skin_input.value)
+        if ambiguous_list:
+            matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
+            await interaction.response.send_message(f"❌ Shorthand **'{self.skin_input.value}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+            return
+
+        c.execute("SELECT set_val, voted_val, demand FROM skins WHERE name = ?", (resolved_skin,))
+        skin_row = c.fetchone()
+        if not skin_row:
+            await interaction.response.send_message(f"❌ Skin **{self.skin_input.value}** not found in database.", ephemeral=True)
+            return
+
+        set_val, old_voted, demand = skin_row
+        effective_impact = impact * sub_weight
+
+        if self.vote_type == "green":
+            new_voted = round(old_voted + effective_impact, 1)
+            msg_text = "Accept (Increase) vote"
+        elif self.vote_type == "red":
+            new_voted = max(0.1, round(old_voted - effective_impact, 1))
+            msg_text = "Decline (Decrease) vote"
+        else:
+            new_voted = old_voted
+            msg_text = "Fair (Neutral) vote"
+
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        c.execute("UPDATE skins SET voted_val = ? WHERE name = ?", (new_voted, resolved_skin))
+        c.execute("INSERT INTO history (name, set_val, voted_val, date) VALUES (?, ?, ?, ?)", (resolved_skin, set_val, new_voted, today))
+        c.execute("INSERT INTO votes (sub_id, user_id, skin_name, vote_type, impact_value) VALUES (?, ?, ?, ?, ?)", 
+                  (self.sub_id, interaction.user.id, resolved_skin, self.vote_type, effective_impact))
+        conn.commit()
+
+        await update_valuelist_board(interaction.guild)
+        await interaction.response.send_message(f"✅ Recorded your **{resolved_skin.title()}** {msg_text}! Voted value updated to **{new_voted}**.", ephemeral=True)
+
+class PublicTradeVotingView(discord.ui.View):
+    def __init__(self, sub_id: int = 0):
+        super().__init__(timeout=None)
+        self.sub_id = sub_id
+
+    def get_active_sub_id(self, interaction: discord.Interaction) -> int:
+        if self.sub_id > 0:
+            return self.sub_id
+        return extract_sub_id_from_message(interaction.message)
+
+    @discord.ui.button(label="Accept / Increase", style=discord.ButtonStyle.green, emoji="🟢", custom_id="tsub_green")
+    async def green_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        active_id = self.get_active_sub_id(interaction)
+        if active_id <= 0:
+            await interaction.response.send_message("❌ This post is broken from an older version! A moderator can fix it using `/resend`.", ephemeral=True)
+            return
+        await interaction.response.send_modal(SkinSelectModal("green", active_id))
+
+    @discord.ui.button(label="Fair / Keep", style=discord.ButtonStyle.secondary, emoji="🟡", custom_id="tsub_yellow")
+    async def yellow_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        active_id = self.get_active_sub_id(interaction)
+        if active_id <= 0:
+            await interaction.response.send_message("❌ This post is broken from an older version! A moderator can fix it using `/resend`.", ephemeral=True)
+            return
+        await interaction.response.send_modal(SkinSelectModal("yellow", active_id))
+
+    @discord.ui.button(label="Decline / Lower", style=discord.ButtonStyle.red, emoji="🔴", custom_id="tsub_red")
+    async def red_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        active_id = self.get_active_sub_id(interaction)
+        if active_id <= 0:
+            await interaction.response.send_message("❌ This post is broken from an older version! A moderator can fix it using `/resend`.", ephemeral=True)
+            return
+        await interaction.response.send_modal(SkinSelectModal("red", active_id))
+
+    @discord.ui.button(label="Void Post", style=discord.ButtonStyle.grey, emoji="✖️", custom_id="tsub_void")
+    async def void_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.manage_messages:
+            await interaction.response.send_message("❌ Only moderators can void posts.", ephemeral=True)
+            return
+        active_id = self.get_active_sub_id(interaction)
+        if active_id <= 0:
+            await interaction.response.send_message("❌ This post is broken from an older version! Use `/resend` to clean it up.", ephemeral=True)
+            return
+        void_submission_votes(active_id)
+        await update_valuelist_board(interaction.guild)
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(view=self)
+        await interaction.response.send_message("✖️ Post successfully voided. All votes reverted.", ephemeral=True)
+
+class PrivateModReviewView(discord.ui.View):
+    def __init__(self, sub_id: int):
+        super().__init__(timeout=None)
+        self.sub_id = sub_id
+
+    @discord.ui.button(label="Approve (Boost Weight)", style=discord.ButtonStyle.green, emoji="✅")
+    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.manage_messages:
+            return
+        c.execute("UPDATE trade_submissions SET status = 'Approved', weight = 1.5 WHERE id = ?", (self.sub_id,))
+        conn.commit()
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(content=f"✅ **Approved by {interaction.user.mention}** (Vote weight boosted to 1.5x).", view=self)
+        await interaction.response.send_message("Submission approved with boost!", ephemeral=True)
+
+    @discord.ui.button(label="Stale (Standard)", style=discord.ButtonStyle.blurple, emoji="⚖️")
+    async def stale(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.manage_messages:
+            return
+        c.execute("UPDATE trade_submissions SET status = 'Stale', weight = 1.0 WHERE id = ?", (self.sub_id,))
+        conn.commit()
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(content=f"⚖️ **Marked Stale by {interaction.user.mention}** (Standard weight 1.0x).", view=self)
+        await interaction.response.send_message("Submission marked stale.", ephemeral=True)
+
+    @discord.ui.button(label="Void", style=discord.ButtonStyle.gray, emoji="✖️")
+    async def void(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.manage_messages:
+            return
+        void_submission_votes(self.sub_id)
+        await update_valuelist_board(interaction.guild)
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(content=f"✖️ **Voided by {interaction.user.mention}** (Votes reverted).", view=self)
+        await interaction.response.send_message("Submission voided and votes reverted.", ephemeral=True)
+
+    @discord.ui.button(label="Delete", style=discord.ButtonStyle.red, emoji="🗑️")
+    async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.manage_messages:
+            return
+        void_submission_votes(self.sub_id)
+        c.execute("DELETE FROM trade_submissions WHERE id = ?", (self.sub_id,))
+        conn.commit()
+        await update_valuelist_board(interaction.guild)
+        await interaction.message.delete()
+        await interaction.response.send_message("🗑️ Submission deleted and votes reverted.", ephemeral=True)
+
+class EphemeralLFView(discord.ui.View):
+    def __init__(self, listings, guild_name):
+        super().__init__(timeout=180)
+        self.listings = listings
+        self.guild_name = guild_name
+        self.page = 0
+        self.per_page = 5
+        self.update_buttons()
+
+    def update_buttons(self):
+        max_pages = max(1, (len(self.listings) + self.per_page - 1) // self.per_page)
+        self.prev_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= max_pages - 1
+
+    def build_embed(self):
+        embed = discord.Embed(title="🔍 L/F Search Results", color=discord.Color.teal())
+        if not self.listings:
+            embed.description = "No listings found matching your search criteria."
+            return embed
+
+        max_pages = (len(self.listings) + self.per_page - 1) // self.per_page
+        self.page = max(0, min(self.page, max_pages - 1))
+
+        start = self.page * self.per_page
+        end = start + self.per_page
+        current_chunk = self.listings[start:end]
+
+        for item_id, user_id, username, have, looking, extra in current_chunk:
+            field_name = f"🆔 #{item_id} | Posted by {username}"
+            field_val = f"🟢 **Have:** {have}\n🎯 **Looking For:** {looking}"
+            if extra and extra != "None":
+                field_val += f"\n📝 **Note:** {extra}"
+            embed.add_field(name=field_name, value=field_val, inline=False)
+
+        embed.set_footer(text=f"Page {self.page + 1} of {max_pages} • Total Matches: {len(self.listings)}")
+        return embed
+
+    @discord.ui.button(label="◀️ Previous", style=discord.ButtonStyle.blurple, custom_id="e_lf_prev")
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page -= 1
+        self.update_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="e_lf_next")
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page += 1
+        self.update_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+class LFBoardView(discord.ui.View):
+    def __init__(self, listings, guild_id):
+        super().__init__(timeout=None)
+        self.listings = listings
+        self.guild_id = guild_id
+        self.page = 0
+        self.per_page = 5
+        self.update_buttons()
+
+    def update_buttons(self):
+        max_pages = max(1, (len(self.listings) + self.per_page - 1) // self.per_page)
+        self.prev_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= max_pages - 1
+
+    def build_embed(self, guild_name):
+        embed = discord.Embed(title="📋 Active Server Looking For (L/F) Board", color=discord.Color.teal())
+        if not self.listings:
+            embed.description = "No active trade listings right now! Use `/lfcreate` to post one."
+            return embed
+
+        max_pages = (len(self.listings) + self.per_page - 1) // self.per_page
+        self.page = max(0, min(self.page, max_pages - 1))
+
+        start = self.page * self.per_page
+        end = start + self.per_page
+        current_chunk = self.listings[start:end]
+
+        for item_id, user_id, username, have, looking, extra in current_chunk:
+            field_name = f"🆔 #{item_id} | Posted by {username}"
+            field_val = f"🟢 **Have:** {have}\n🎯 **Looking For:** {looking}"
+            if extra and extra != "None":
+                field_val += f"\n📝 **Note:** {extra}"
+            embed.add_field(name=field_name, value=field_val, inline=False)
+
+        embed.set_footer(text=f"Page {self.page + 1} of {max_pages} • Total Listings: {len(self.listings)}")
+        return embed
+
+    @discord.ui.button(label="◀️ Previous", style=discord.ButtonStyle.blurple, custom_id="lf_prev")
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page -= 1
+        self.update_buttons()
+        await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
+
+    @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="lf_next")
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page += 1
+        self.update_buttons()
+        await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
 
 # --- HELP & INFO COMMANDS ---
 @bot.tree.command(name="help", description="View all ValU bot commands and how to use them")
@@ -426,6 +798,7 @@ async def help_cmd(interaction: discord.Interaction):
             value=(
                 "`/setvalue` — Set official Set Value, Demand (e.g. 8/8), and Category for a skin.\n"
                 "`/clearvotevalue [skin]` — Reset a skin's voted value back to its Set Value and clear votes.\n"
+                "`/resend [messageid]` — Fix and resend a broken post from an older bot version (or delete if unrecoverable).\n"
                 "`/aliasadd` — Add a shorthand nickname/abbreviation for a skin.\n"
                 "`/valuelistchannelset` — Set the live-updating value list board channel.\n"
                 "`/wflchannelset` / `/lfchannelset` — Set designated poll and L/F board channels.\n"
@@ -449,6 +822,107 @@ async def info(interaction: discord.Interaction):
     embed.add_field(name="📅 Last Update", value=f"**{last_updated}**", inline=True)
     embed.add_field(name="📦 Total Items Tracked", value=f"**{total_skins}** skins", inline=True)
     await interaction.response.send_message(embed=embed)
+
+# --- RESEND BROKEN POST COMMAND ---
+@bot.tree.command(name="resend", description="Moderator: Resend a broken bot message from an older version (or delete if unrecoverable)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def resend(interaction: discord.Interaction, messageid: str):
+    if not messageid.isdigit():
+        await interaction.response.send_message("❌ Please provide a valid numeric Discord Message ID.", ephemeral=True)
+        return
+
+    msg_id = int(messageid)
+    try:
+        old_msg = await interaction.channel.fetch_message(msg_id)
+    except discord.NotFound:
+        await interaction.response.send_message("❌ Message not found in this channel.", ephemeral=True)
+        return
+    except discord.Forbidden:
+        await interaction.response.send_message("❌ Bot lacks permission to view message history in this channel.", ephemeral=True)
+        return
+
+    if old_msg.author.id != bot.user.id:
+        await interaction.response.send_message("❌ That message was not sent by this bot.", ephemeral=True)
+        return
+
+    if not old_msg.embeds:
+        await old_msg.delete()
+        await interaction.response.send_message("🗑️ Message had no embed data to recover, so it was deleted.", ephemeral=True)
+        return
+
+    old_embed = old_msg.embeds[0]
+    title = old_embed.title or ""
+
+    # Case 1: Community Trade Valuation Submission
+    if "Community Trade Valuation" in title:
+        sub_id = extract_sub_id_from_message(old_msg)
+        c.execute("SELECT submitter_name, image_url, status FROM trade_submissions WHERE id = ?", (sub_id,))
+        sub_row = c.fetchone()
+
+        if sub_id > 0 and sub_row and sub_row[2] != "Voided":
+            new_embed = discord.Embed(
+                title=f"📊 Community Trade Valuation #{sub_id}",
+                description=old_embed.description,
+                color=discord.Color.gold()
+            )
+            if old_embed.image and old_embed.image.url:
+                new_embed.set_image(url=old_embed.image.url)
+            elif sub_row[1]:
+                new_embed.set_image(url=sub_row[1])
+            if old_embed.footer and old_embed.footer.text:
+                new_embed.set_footer(text=old_embed.footer.text)
+
+            await interaction.channel.send(embed=new_embed, view=PublicTradeVotingView(sub_id))
+            await old_msg.delete()
+            await interaction.response.send_message(f"✅ Resent **Community Trade Valuation #{sub_id}** with fresh voting buttons!", ephemeral=True)
+            return
+        else:
+            await old_msg.delete()
+            await interaction.response.send_message("🗑️ Submission could not be recovered (voided or missing from database), so the broken post was deleted.", ephemeral=True)
+            return
+
+    # Case 2: Moderator Review Submission
+    if "Moderator Review: Submission" in title:
+        sub_id = extract_sub_id_from_message(old_msg)
+        c.execute("SELECT status FROM trade_submissions WHERE id = ?", (sub_id,))
+        sub_row = c.fetchone()
+
+        if sub_id > 0 and sub_row:
+            new_embed = discord.Embed(
+                title=f"🔒 Moderator Review: Submission #{sub_id}",
+                description=old_embed.description,
+                color=discord.Color.orange()
+            )
+            if old_embed.image and old_embed.image.url:
+                new_embed.set_image(url=old_embed.image.url)
+            if old_embed.footer and old_embed.footer.text:
+                new_embed.set_footer(text=old_embed.footer.text)
+
+            await interaction.channel.send(embed=new_embed, view=PrivateModReviewView(sub_id))
+            await old_msg.delete()
+            await interaction.response.send_message(f"✅ Resent **Moderator Review #{sub_id}** with fresh review buttons!", ephemeral=True)
+            return
+        else:
+            await old_msg.delete()
+            await interaction.response.send_message("🗑️ Review post could not be recovered from database, so it was deleted.", ephemeral=True)
+            return
+
+    # Case 3: W/F/L (Accept / Decline) Poll
+    if "Trade Accept / Decline Check" in title and len(old_embed.fields) >= 2:
+        new_embed = discord.Embed(title="⚖️ Trade Accept / Decline Check", color=discord.Color.gold())
+        new_embed.add_field(name=old_embed.fields[0].name, value=old_embed.fields[0].value, inline=False)
+        new_embed.add_field(name=old_embed.fields[1].name, value=old_embed.fields[1].value, inline=False)
+        if old_embed.footer and old_embed.footer.text:
+            new_embed.set_footer(text=old_embed.footer.text, icon_url=old_embed.footer.icon_url)
+
+        await interaction.channel.send(embed=new_embed, view=ADView())
+        await old_msg.delete()
+        await interaction.response.send_message("✅ Resent the **W/F/L Trade Poll** with fresh voting buttons!", ephemeral=True)
+        return
+
+    # Fallback: Unrecoverable / unknown post format
+    await old_msg.delete()
+    await interaction.response.send_message("🗑️ Could not recover that post format, so the old message was deleted.", ephemeral=True)
 
 # --- SETTINGS COMMANDS ---
 @bot.tree.command(name="wflchannelset", description="Set designated channel for A/D trade requests")
@@ -776,308 +1250,12 @@ async def value(interaction: discord.Interaction, skin: str):
     embed.set_image(url="attachment://graph.png")
     await interaction.response.send_message(embed=embed, file=file)
 
-# --- INTERACTIVE VIEWS ---
-class SkinSelectModal(discord.ui.Modal, title="Endorse Item Value"):
-    skin_input = discord.ui.TextInput(label="Which item/skin are you endorsing?", placeholder="e.g. T-Rex")
-
-    def __init__(self, vote_type: str, sub_id: int):
-        super().__init__()
-        self.vote_type = vote_type
-        self.sub_id = sub_id
-
-    async def on_submit(self, interaction: discord.Interaction):
-        impact = get_user_vote_impact(interaction.guild, interaction.user)
-        if impact <= 0.0:
-            await interaction.response.send_message("❌ You do not have a role with voting permissions to impact values.", ephemeral=True)
-            return
-
-        c.execute("SELECT submitter_id, status, weight FROM trade_submissions WHERE id = ?", (self.sub_id,))
-        sub_row = c.fetchone()
-        if not sub_row:
-            await interaction.response.send_message("❌ Submission no longer exists.", ephemeral=True)
-            return
-        
-        submitter_id, status, sub_weight = sub_row
-        if interaction.user.id == submitter_id:
-            await interaction.response.send_message("❌ You cannot vote on your own trade submission!", ephemeral=True)
-            return
-        if status == "Voided":
-            await interaction.response.send_message("❌ This submission has been voided by moderators.", ephemeral=True)
-            return
-
-        resolved_skin, ambiguous_list = resolve_skin(self.skin_input.value)
-        if ambiguous_list:
-            matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
-            await interaction.response.send_message(f"❌ Shorthand **'{self.skin_input.value}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
-            return
-
-        c.execute("SELECT set_val, voted_val, demand FROM skins WHERE name = ?", (resolved_skin,))
-        skin_row = c.fetchone()
-        if not skin_row:
-            await interaction.response.send_message(f"❌ Skin **{self.skin_input.value}** not found in database.", ephemeral=True)
-            return
-
-        set_val, old_voted, demand = skin_row
-        effective_impact = impact * sub_weight
-
-        if self.vote_type == "green":
-            new_voted = round(old_voted + effective_impact, 1)
-            msg_text = "Accept (Increase) vote"
-        elif self.vote_type == "red":
-            new_voted = max(0.1, round(old_voted - effective_impact, 1))
-            msg_text = "Decline (Decrease) vote"
-        else:
-            new_voted = old_voted
-            msg_text = "Fair (Neutral) vote"
-
-        today = datetime.date.today().strftime("%Y-%m-%d")
-        c.execute("UPDATE skins SET voted_val = ? WHERE name = ?", (new_voted, resolved_skin))
-        c.execute("INSERT INTO history (name, set_val, voted_val, date) VALUES (?, ?, ?, ?)", (resolved_skin, set_val, new_voted, today))
-        c.execute("INSERT INTO votes (sub_id, user_id, skin_name, vote_type, impact_value) VALUES (?, ?, ?, ?, ?)", 
-                  (self.sub_id, interaction.user.id, resolved_skin, self.vote_type, effective_impact))
-        conn.commit()
-
-        await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message(f"✅ Recorded your **{resolved_skin.title()}** {msg_text}! Voted value updated to **{new_voted}**.", ephemeral=True)
-
-class PublicTradeVotingView(discord.ui.View):
-    def __init__(self, sub_id: int):
-        super().__init__(timeout=None)
-        self.sub_id = sub_id
-
-    @discord.ui.button(label="Accept / Increase", style=discord.ButtonStyle.green, emoji="🟢", custom_id="tsub_green")
-    async def green_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SkinSelectModal("green", self.sub_id))
-
-    @discord.ui.button(label="Fair / Keep", style=discord.ButtonStyle.secondary, emoji="🟡", custom_id="tsub_yellow")
-    async def yellow_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SkinSelectModal("yellow", self.sub_id))
-
-    @discord.ui.button(label="Decline / Lower", style=discord.ButtonStyle.red, emoji="🔴", custom_id="tsub_red")
-    async def red_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(SkinSelectModal("red", self.sub_id))
-
-    @discord.ui.button(label="Void Post", style=discord.ButtonStyle.grey, emoji="✖️", custom_id="tsub_void")
-    async def void_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.user.guild_permissions.manage_messages:
-            await interaction.response.send_message("❌ Only moderators can void posts.", ephemeral=True)
-            return
-        void_submission_votes(self.sub_id)
-        await update_valuelist_board(interaction.guild)
-        for child in self.children:
-            child.disabled = True
-        await interaction.message.edit(view=self)
-        await interaction.response.send_message("✖️ Post successfully voided. All votes reverted.", ephemeral=True)
-
-class PrivateModReviewView(discord.ui.View):
-    def __init__(self, sub_id: int):
-        super().__init__(timeout=None)
-        self.sub_id = sub_id
-
-    @discord.ui.button(label="Approve (Boost Weight)", style=discord.ButtonStyle.green, emoji="✅")
-    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.user.guild_permissions.manage_messages:
-            return
-        c.execute("UPDATE trade_submissions SET status = 'Approved', weight = 1.5 WHERE id = ?", (self.sub_id,))
-        conn.commit()
-        for child in self.children:
-            child.disabled = True
-        await interaction.message.edit(content=f"✅ **Approved by {interaction.user.mention}** (Vote weight boosted to 1.5x).", view=self)
-        await interaction.response.send_message("Submission approved with boost!", ephemeral=True)
-
-    @discord.ui.button(label="Stale (Standard)", style=discord.ButtonStyle.blurple, emoji="⚖️")
-    async def stale(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.user.guild_permissions.manage_messages:
-            return
-        c.execute("UPDATE trade_submissions SET status = 'Stale', weight = 1.0 WHERE id = ?", (self.sub_id,))
-        conn.commit()
-        for child in self.children:
-            child.disabled = True
-        await interaction.message.edit(content=f"⚖️ **Marked Stale by {interaction.user.mention}** (Standard weight 1.0x).", view=self)
-        await interaction.response.send_message("Submission marked stale.", ephemeral=True)
-
-    @discord.ui.button(label="Void", style=discord.ButtonStyle.gray, emoji="✖️")
-    async def void(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.user.guild_permissions.manage_messages:
-            return
-        void_submission_votes(self.sub_id)
-        await update_valuelist_board(interaction.guild)
-        for child in self.children:
-            child.disabled = True
-        await interaction.message.edit(content=f"✖️ **Voided by {interaction.user.mention}** (Votes reverted).", view=self)
-        await interaction.response.send_message("Submission voided and votes reverted.", ephemeral=True)
-
-    @discord.ui.button(label="Delete", style=discord.ButtonStyle.red, emoji="🗑️")
-    async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.user.guild_permissions.manage_messages:
-            return
-        void_submission_votes(self.sub_id)
-        c.execute("DELETE FROM trade_submissions WHERE id = ?", (self.sub_id,))
-        conn.commit()
-        await update_valuelist_board(interaction.guild)
-        await interaction.message.delete()
-        await interaction.response.send_message("🗑️ Submission deleted and votes reverted.", ephemeral=True)
-
-class EphemeralLFView(discord.ui.View):
-    def __init__(self, listings, guild_name):
-        super().__init__(timeout=180)
-        self.listings = listings
-        self.guild_name = guild_name
-        self.page = 0
-        self.per_page = 5
-        self.update_buttons()
-
-    def update_buttons(self):
-        max_pages = max(1, (len(self.listings) + self.per_page - 1) // self.per_page)
-        self.prev_button.disabled = self.page <= 0
-        self.next_button.disabled = self.page >= max_pages - 1
-
-    def build_embed(self):
-        embed = discord.Embed(title="🔍 L/F Search Results", color=discord.Color.teal())
-        if not self.listings:
-            embed.description = "No listings found matching your search criteria."
-            return embed
-
-        max_pages = (len(self.listings) + self.per_page - 1) // self.per_page
-        self.page = max(0, min(self.page, max_pages - 1))
-
-        start = self.page * self.per_page
-        end = start + self.per_page
-        current_chunk = self.listings[start:end]
-
-        for item_id, user_id, username, have, looking, extra in current_chunk:
-            field_name = f"🆔 #{item_id} | Posted by {username}"
-            field_val = f"🟢 **Have:** {have}\n🎯 **Looking For:** {looking}"
-            if extra and extra != "None":
-                field_val += f"\n📝 **Note:** {extra}"
-            embed.add_field(name=field_name, value=field_val, inline=False)
-
-        embed.set_footer(text=f"Page {self.page + 1} of {max_pages} • Total Matches: {len(self.listings)}")
-        return embed
-
-    @discord.ui.button(label="◀️ Previous", style=discord.ButtonStyle.blurple, custom_id="e_lf_prev")
-    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.page -= 1
-        self.update_buttons()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="e_lf_next")
-    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.page += 1
-        self.update_buttons()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-class LFBoardView(discord.ui.View):
-    def __init__(self, listings, guild_id):
-        super().__init__(timeout=None)
-        self.listings = listings
-        self.guild_id = guild_id
-        self.page = 0
-        self.per_page = 5
-        self.update_buttons()
-
-    def update_buttons(self):
-        max_pages = max(1, (len(self.listings) + self.per_page - 1) // self.per_page)
-        self.prev_button.disabled = self.page <= 0
-        self.next_button.disabled = self.page >= max_pages - 1
-
-    def build_embed(self, guild_name):
-        embed = discord.Embed(title="📋 Active Server Looking For (L/F) Board", color=discord.Color.teal())
-        if not self.listings:
-            embed.description = "No active trade listings right now! Use `/lfcreate` to post one."
-            return embed
-
-        max_pages = (len(self.listings) + self.per_page - 1) // self.per_page
-        self.page = max(0, min(self.page, max_pages - 1))
-
-        start = self.page * self.per_page
-        end = start + self.per_page
-        current_chunk = self.listings[start:end]
-
-        for item_id, user_id, username, have, looking, extra in current_chunk:
-            field_name = f"🆔 #{item_id} | Posted by {username}"
-            field_val = f"🟢 **Have:** {have}\n🎯 **Looking For:** {looking}"
-            if extra and extra != "None":
-                field_val += f"\n📝 **Note:** {extra}"
-            embed.add_field(name=field_name, value=field_val, inline=False)
-
-        embed.set_footer(text=f"Page {self.page + 1} of {max_pages} • Total Listings: {len(self.listings)}")
-        return embed
-
-    @discord.ui.button(label="◀️ Previous", style=discord.ButtonStyle.blurple, custom_id="lf_prev")
-    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.page -= 1
-        self.update_buttons()
-        await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
-
-    @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="lf_next")
-    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.page += 1
-        self.update_buttons()
-        await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
-
 # --- W/F/L (A/D) POLL COMMAND ---
 @bot.tree.command(name="wfl", description="Post an Accept / Decline trade poll")
 async def wfl(interaction: discord.Interaction, my: str, their: str):
     c.execute("SELECT wfl_channel_id FROM wfl_settings WHERE guild_id = ?", (interaction.guild.id,))
     setting = c.fetchone()
     target_channel = bot.get_channel(setting[0]) if setting else interaction.channel
-
-    class ADView(discord.ui.View):
-        def __init__(self):
-            super().__init__(timeout=None)
-            self.accepts = set()
-            self.fairs = set()
-            self.declines = set()
-
-        async def update_labels(self, inter: discord.Interaction):
-            for child in self.children:
-                if child.custom_id == "accept":
-                    child.label = f"🟢 Accept ({len(self.accepts)})"
-                elif child.custom_id == "fair":
-                    child.label = f"🟡 Fair ({len(self.fairs)})"
-                elif child.custom_id == "decline":
-                    child.label = f"🔴 Decline ({len(self.declines)})"
-            await inter.message.edit(view=self)
-
-        @discord.ui.button(label="🟢 Accept (0)", style=discord.ButtonStyle.secondary, custom_id="accept")
-        async def accept_btn(self, inter: discord.Interaction, button: discord.ui.Button):
-            uid = inter.user.id
-            self.fairs.discard(uid)
-            self.declines.discard(uid)
-            if uid in self.accepts:
-                self.accepts.remove(uid)
-                await inter.response.send_message("Removed your **Accept** vote.", ephemeral=True)
-            else:
-                self.accepts.add(uid)
-                await inter.response.send_message("Voted **Accept**!", ephemeral=True)
-            await self.update_labels(inter)
-
-        @discord.ui.button(label="🟡 Fair (0)", style=discord.ButtonStyle.secondary, custom_id="fair")
-        async def fair_btn(self, inter: discord.Interaction, button: discord.ui.Button):
-            uid = inter.user.id
-            self.accepts.discard(uid)
-            self.declines.discard(uid)
-            if uid in self.fairs:
-                self.fairs.remove(uid)
-                await inter.response.send_message("Removed your **Fair** vote.", ephemeral=True)
-            else:
-                self.fairs.add(uid)
-                await inter.response.send_message("Voted **Fair**!", ephemeral=True)
-            await self.update_labels(inter)
-
-        @discord.ui.button(label="🔴 Decline (0)", style=discord.ButtonStyle.secondary, custom_id="decline")
-        async def decline_btn(self, inter: discord.Interaction, button: discord.ui.Button):
-            uid = inter.user.id
-            self.accepts.discard(uid)
-            self.fairs.discard(uid)
-            if uid in self.declines:
-                self.declines.remove(uid)
-                await inter.response.send_message("Removed your **Decline** vote.", ephemeral=True)
-            else:
-                self.declines.add(uid)
-                await inter.response.send_message("Voted **Decline**!", ephemeral=True)
-            await self.update_labels(inter)
 
     embed = discord.Embed(title="⚖️ Trade Accept / Decline Check", color=discord.Color.gold())
     embed.add_field(name="🟢 My Offer", value=my, inline=False)
@@ -1195,8 +1373,9 @@ async def tradesubmit(
         await interaction.response.send_message("❌ Configured channels could not be found. Please reset them.", ephemeral=True)
         return
 
-    c.execute("INSERT INTO trade_submissions (guild_id, submitter_id, submitter_name, image_url, status, weight) VALUES (?, ?, ?, ?, ?, ?)",
-              (interaction.guild.id, interaction.user.id, interaction.user.display_name, proof.url, "Pending", 1.0))
+    created_now = datetime.datetime.now().isoformat()
+    c.execute("INSERT INTO trade_submissions (guild_id, submitter_id, submitter_name, image_url, status, weight, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+              (interaction.guild.id, interaction.user.id, interaction.user.display_name, proof.url, "Pending", 1.0, created_now))
     conn.commit()
     sub_id = c.lastrowid
 
