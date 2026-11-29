@@ -16,11 +16,13 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID"))
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.0"
+BOT_VERSION = "v2.1"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
 intents.message_content = True
+intents.guilds = True
+intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Optional: Paste your Bloxlink API key here to verify Roblox accounts via API (leave empty to skip)
@@ -38,7 +40,7 @@ c.execute('''CREATE TABLE IF NOT EXISTS wfl_settings
 c.execute('''CREATE TABLE IF NOT EXISTS lf_settings 
              (guild_id INTEGER PRIMARY KEY, lf_channel_id INTEGER, message_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS lf_listings 
-             (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT)''')
+             (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT, expires_at TEXT)''')
 
 try:
     c.execute("ALTER TABLE lf_listings ADD COLUMN expires_at TEXT")
@@ -62,6 +64,10 @@ c.execute('''CREATE TABLE IF NOT EXISTS votes
              (id INTEGER PRIMARY KEY AUTOINCREMENT, sub_id INTEGER, user_id INTEGER, skin_name TEXT, vote_type TEXT, impact_value REAL)''')
 c.execute('''CREATE TABLE IF NOT EXISTS role_impacts 
              (guild_id INTEGER, role_id INTEGER PRIMARY KEY, impact_value REAL)''')
+c.execute('''CREATE TABLE IF NOT EXISTS trade_user_settings 
+             (user_id INTEGER PRIMARY KEY, allow_trades INTEGER DEFAULT 1)''')
+c.execute('''CREATE TABLE IF NOT EXISTS trade_blocks 
+             (user_id INTEGER, blocked_user_id INTEGER, PRIMARY KEY (user_id, blocked_user_id))''')
 c.execute('''CREATE TABLE IF NOT EXISTS skin_aliases 
              (alias TEXT PRIMARY KEY, skin_name TEXT)''')
 conn.commit()
@@ -234,6 +240,23 @@ async def on_ready():
         periodic_value_list_update.start()
     print(f"Logged in as {bot.user} | ValU Bot ({BOT_VERSION})! Duplicates cleared and commands synced.")
 
+# --- TRADE TICKET VIEW ---
+class TradeTicketView(discord.ui.View):
+    def __init__(self, creator_id: int, target_id: int):
+        super().__init__(timeout=None)
+        self.creator_id = creator_id
+        self.target_id = target_id
+
+    @discord.ui.button(label="Cancel / Close Trade", style=discord.ButtonStyle.red, emoji="🔒", custom_id="close_trade")
+    async def close_trade(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id not in [self.creator_id, self.target_id] and not interaction.user.guild_permissions.manage_channels:
+            await interaction.response.send_message("❌ Only the participants or a moderator can close this trade channel.", ephemeral=True)
+            return
+        
+        await interaction.response.send_message("🔒 Closing trade channel in 5 seconds...", ephemeral=True)
+        await asyncio.sleep(5)
+        await interaction.channel.delete()
+
 # --- BOT INFO & SETTINGS COMMANDS ---
 @bot.tree.command(name="info", description="View ValU bot version, last update date, and total tracked skins")
 async def info(interaction: discord.Interaction):
@@ -272,47 +295,66 @@ async def valuelistchannelset(interaction: discord.Interaction, channel: discord
     await interaction.response.send_message(f"✅ Value list board channel set to {channel.mention}. Posting live list...", ephemeral=True)
     await update_valuelist_board(interaction.guild)
 
-@bot.tree.command(name="tsubchannelsetpub", description="Set public channel for community trade voting posts")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
-    c.execute("SELECT priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
-    row = c.fetchone()
-    priv = row[0] if row else None
-    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, channel.id, priv))
+@bot.tree.command(name="tradesettings", description="Toggle whether you allow incoming private trade requests")
+async def tradesettings(interaction: discord.Interaction, allow: bool):
+    allow_val = 1 if allow else 0
+    c.execute("REPLACE INTO trade_user_settings (user_id, allow_trades) VALUES (?, ?)", (interaction.user.id, allow_val))
     conn.commit()
-    await interaction.response.send_message(f"✅ Public trade voting channel set to {channel.mention}.", ephemeral=True)
+    status = "enabled" if allow else "disabled"
+    await interaction.response.send_message(f"✅ Your private trade requests have been **{status}**.", ephemeral=True)
 
-@bot.tree.command(name="tsubchannelsetpriv", description="Set private moderator channel for trade post reviews")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def tsubchannelsetpriv(interaction: discord.Interaction, channel: discord.TextChannel):
-    c.execute("SELECT pub_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
-    row = c.fetchone()
-    pub = row[0] if row else None
-    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, pub, channel.id))
+@bot.tree.command(name="tradeblock", description="Block a specific user from starting trades with you")
+async def tradeblock(interaction: discord.Interaction, user: discord.Member):
+    if user.id == interaction.user.id:
+        await interaction.response.send_message("❌ You cannot block yourself.", ephemeral=True)
+        return
+    c.execute("REPLACE INTO trade_blocks (user_id, blocked_user_id) VALUES (?, ?)", (interaction.user.id, user.id))
     conn.commit()
-    await interaction.response.send_message(f"✅ Private moderator review channel set to {channel.mention}.", ephemeral=True)
+    await interaction.response.send_message(f"✅ Successfully blocked trades from {user.mention}.", ephemeral=True)
 
-@bot.tree.command(name="tradeimpactroleadd", description="Set the vote impact percentage for a specific role")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def tradeimpactroleadd(interaction: discord.Interaction, role: discord.Role, percentage: float):
-    c.execute("REPLACE INTO role_impacts (guild_id, role_id, impact_value) VALUES (?, ?, ?)", (interaction.guild.id, role.id, percentage))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Role **{role.name}** vote impact set to **{percentage}**.", ephemeral=True)
-
-@bot.tree.command(name="tradeimpactroleview", description="View all roles and their voting impact values")
-async def tradeimpactroleview(interaction: discord.Interaction):
-    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (interaction.guild.id,))
-    rows = c.fetchall()
-    if not rows:
-        await interaction.response.send_message("❌ No special role impacts have been configured yet (`/tradeimpactroleadd`).", ephemeral=True)
+@bot.tree.command(name="trade", description="Open a private negotiation ticket channel with another user")
+async def trade(interaction: discord.Interaction, user: discord.Member):
+    if user.id == interaction.user.id:
+        await interaction.response.send_message("❌ You cannot trade with yourself.", ephemeral=True)
+        return
+    if user.bot:
+        await interaction.response.send_message("❌ You cannot trade with a bot.", ephemeral=True)
         return
 
-    embed = discord.Embed(title="🛡️ Trade Vote Impact Roles", color=discord.Color.blurple())
-    for role_id, impact in rows:
-        role = interaction.guild.get_role(role_id)
-        role_name = role.mention if role else f"Deleted Role (ID: {role_id})"
-        embed.add_field(name=role_name, value=f"Impact: **+{impact}**", inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    # Check if target allows trades
+    c.execute("SELECT allow_trades FROM trade_user_settings WHERE user_id = ?", (user.id,))
+    row = c.fetchone()
+    if row and row[0] == 0:
+        await interaction.response.send_message("❌ This user has disabled incoming trade requests.", ephemeral=True)
+        return
+
+    # Check if target blocked this user
+    c.execute("SELECT 1 FROM trade_blocks WHERE user_id = ? AND blocked_user_id = ?", (user.id, interaction.user.id))
+    if c.fetchone():
+        await interaction.response.send_message("❌ You have been blocked from trading with this user.", ephemeral=True)
+        return
+
+    guild = interaction.guild
+
+    # Overwrite permissions: only bot, creator, target, and manage_channels can view
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(read_messages=False),
+        guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True, manage_channels=True),
+        interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        user: discord.PermissionOverwrite(read_messages=True, send_messages=True)
+    }
+
+    try:
+        channel_name = f"trade-{interaction.user.name}-{user.name}".lower()[:99]
+        trade_channel = await guild.create_text_channel(name=channel_name, overwrites=overwrites)
+        
+        embed = discord.Embed(title="🤝 Trade Negotiation Room", description=f"Private trade channel opened between {interaction.user.mention} and {user.mention}.", color=discord.Color.green())
+        view = TradeTicketView(interaction.user.id, user.id)
+        
+        await trade_channel.send(content=f"{interaction.user.mention} {user.mention}", embed=embed, view=view)
+        await interaction.response.send_message(f"✅ Trade channel created successfully: {trade_channel.mention}", ephemeral=True)
+    except discord.Forbidden:
+        await interaction.response.send_message("❌ Bot lacks permission to create channels. Please ensure the bot has the 'Manage Channels' permission.", ephemeral=True)
 
 # --- ECONOMY / SKIN COMMANDS ---
 @bot.tree.command(name="setvalue", description="Moderator: Set official Set Value of a skin with an optional category")
@@ -383,7 +425,6 @@ async def value(interaction: discord.Interaction, skin: str):
     await interaction.response.send_message(embed=embed, file=file)
 
 # --- INTERACTIVE VIEWS ---
-
 class SkinSelectModal(discord.ui.Modal, title="Endorse Item Value"):
     skin_input = discord.ui.TextInput(label="Which item/skin are you endorsing?", placeholder="e.g. T-Rex")
 
