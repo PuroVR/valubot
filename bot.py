@@ -16,7 +16,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID"))
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v1.9"
+BOT_VERSION = "v1.91"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -40,7 +40,15 @@ c.execute('''CREATE TABLE IF NOT EXISTS wfl_settings
 c.execute('''CREATE TABLE IF NOT EXISTS lf_settings 
              (guild_id INTEGER PRIMARY KEY, lf_channel_id INTEGER, message_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS lf_listings 
-             (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT, expires_at TEXT)''')
+             (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT)''')
+
+# Safe migration check for expires_at column if database already existed
+try:
+    c.execute("ALTER TABLE lf_listings ADD COLUMN expires_at TEXT")
+    conn.commit()
+except sqlite3.OperationalError:
+    pass # Column already exists
+
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
              (guild_id INTEGER PRIMARY KEY, pub_channel_id INTEGER, priv_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS trade_submissions 
@@ -83,9 +91,7 @@ def validate_skin_list(skin_string: str) -> tuple[bool, str]:
     return True, ""
 
 def get_user_vote_impact(guild: discord.Guild, member: discord.Member) -> float:
-    """Calculates the user's vote impact based on their roles. Returns 0.0 if no matching role."""
     if member.guild_permissions.manage_messages:
-        # Default high impact for mods if not explicitly set
         max_impact = 0.3
     else:
         max_impact = 0.0
@@ -127,9 +133,8 @@ def void_submission_votes(sub_id: int):
     conn.commit()
 
 async def update_lf_board(guild: discord.Guild):
-    # Clean up expired listings first
     now_str = datetime.datetime.now().isoformat()
-    c.execute("DELETE FROM lf_listings WHERE guild_id = ? AND expires_at < ?", (guild.id, now_str))
+    c.execute("DELETE FROM lf_listings WHERE guild_id = ? AND expires_at IS NOT NULL AND expires_at < ?", (guild.id, now_str))
     conn.commit()
 
     c.execute("SELECT lf_channel_id, message_id FROM lf_settings WHERE guild_id = ?", (guild.id,))
@@ -150,16 +155,18 @@ async def update_lf_board(guild: discord.Guild):
 
     try:
         if message_id:
-            msg = await channel.fetch_message(message_id)
-            await msg.edit(embed=embed, view=view)
-        else:
-            msg = await channel.send(embed=embed, view=view)
-            c.execute("UPDATE lf_settings SET message_id = ? WHERE guild_id = ?", (msg.id, guild.id))
-            conn.commit()
-    except discord.NotFound:
+            try:
+                msg = await channel.fetch_message(message_id)
+                await msg.edit(embed=embed, view=view)
+                return
+            except discord.NotFound:
+                pass # Message was deleted, send a new one below
+
         msg = await channel.send(embed=embed, view=view)
         c.execute("UPDATE lf_settings SET message_id = ? WHERE guild_id = ?", (msg.id, guild.id))
         conn.commit()
+    except Exception as e:
+        print(f"Error updating LF board: {e}")
 
 @bot.event
 async def on_ready():
@@ -476,7 +483,7 @@ class LFBoardView(discord.ui.View):
         end = start + self.per_page
         current_chunk = self.listings[start:end]
 
-        for item_id, user_id, username, have, looking, extra, expires_at in current_chunk:
+        for item_id, user_id, username, have, looking, extra in current_chunk:
             field_name = f"🆔 #{item_id} | Posted by {username}"
             field_val = f"🟢 **Have:** {have}\n🎯 **Looking For:** {looking}"
             if extra and extra != "None":
