@@ -19,7 +19,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.3"
+BOT_VERSION = "v2.3.2"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -73,6 +73,8 @@ c.execute('''CREATE TABLE IF NOT EXISTS valuelist_settings
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
              (guild_id INTEGER PRIMARY KEY, pub_channel_id INTEGER, priv_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS vote_role_settings 
+             (guild_id INTEGER PRIMARY KEY, role_id INTEGER)''')
+c.execute('''CREATE TABLE IF NOT EXISTS blacklist_role_settings 
              (guild_id INTEGER PRIMARY KEY, role_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS trade_submissions 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, submitter_id INTEGER, submitter_name TEXT, image_url TEXT, status TEXT, weight REAL)''')
@@ -191,7 +193,17 @@ def validate_skin_list(skin_string: str) -> tuple[bool, str, list[str]]:
             return False, name, []
     return True, "", []
 
+def is_blacklisted(member: discord.Member, guild_id: int) -> bool:
+    c.execute("SELECT role_id FROM blacklist_role_settings WHERE guild_id = ?", (guild_id,))
+    row = c.fetchone()
+    if not row:
+        return False
+    blacklist_role_id = row[0]
+    return any(role.id == blacklist_role_id for role in member.roles)
+
 def check_voter_permissions(interaction: discord.Interaction) -> bool:
+    if is_blacklisted(interaction.user, interaction.guild.id):
+        return False
     if interaction.user.guild_permissions.manage_messages:
         return True
     c.execute("SELECT role_id FROM vote_role_settings WHERE guild_id = ?", (interaction.guild.id,))
@@ -337,6 +349,9 @@ class SingleSkinVoteView(discord.ui.View):
 
     @discord.ui.button(label="Yes", style=discord.ButtonStyle.green, custom_id="vote_yes")
     async def yes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(interaction.user, interaction.guild.id):
+            await interaction.response.send_message("❌ You are blacklisted and cannot vote on value polls.", ephemeral=True)
+            return
         if self.check_expired():
             await interaction.response.send_message("❌ This poll has expired (48-hour limit reached).", ephemeral=True)
             return
@@ -353,6 +368,9 @@ class SingleSkinVoteView(discord.ui.View):
 
     @discord.ui.button(label="Same", style=discord.ButtonStyle.secondary, custom_id="vote_same")
     async def same_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(interaction.user, interaction.guild.id):
+            await interaction.response.send_message("❌ You are blacklisted and cannot vote on value polls.", ephemeral=True)
+            return
         if self.check_expired():
             await interaction.response.send_message("❌ This poll has expired (48-hour limit reached).", ephemeral=True)
             return
@@ -367,6 +385,9 @@ class SingleSkinVoteView(discord.ui.View):
 
     @discord.ui.button(label="No", style=discord.ButtonStyle.red, custom_id="vote_no")
     async def no_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(interaction.user, interaction.guild.id):
+            await interaction.response.send_message("❌ You are blacklisted and cannot vote on value polls.", ephemeral=True)
+            return
         if self.check_expired():
             await interaction.response.send_message("❌ This poll has expired (48-hour limit reached).", ephemeral=True)
             return
@@ -393,6 +414,9 @@ class CompareSelect(discord.ui.Select):
         super().__init__(placeholder="Select which skin is worth more...", min_values=1, max_values=1, options=options, custom_id="compare_select")
 
     async def callback(self, interaction: discord.Interaction):
+        if is_blacklisted(interaction.user, interaction.guild.id):
+            await interaction.response.send_message("❌ You are blacklisted and cannot vote on comparison polls.", ephemeral=True)
+            return
         if self.parent_view.check_expired():
             await interaction.response.send_message("❌ This comparison poll has expired (48-hour limit reached).", ephemeral=True)
             return
@@ -467,6 +491,9 @@ class ADView(discord.ui.View):
 
     @discord.ui.button(label="🟢 Accept (0)", style=discord.ButtonStyle.secondary, custom_id="accept")
     async def accept_btn(self, inter: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(inter.user, inter.guild.id):
+            await inter.response.send_message("❌ You are blacklisted and cannot participate in A/D messages.", ephemeral=True)
+            return
         uid = inter.user.id
         self.fairs.discard(uid)
         self.declines.discard(uid)
@@ -480,6 +507,9 @@ class ADView(discord.ui.View):
 
     @discord.ui.button(label="🟡 Fair (0)", style=discord.ButtonStyle.secondary, custom_id="fair")
     async def fair_btn(self, inter: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(inter.user, inter.guild.id):
+            await inter.response.send_message("❌ You are blacklisted and cannot participate in A/D messages.", ephemeral=True)
+            return
         uid = inter.user.id
         self.accepts.discard(uid)
         self.declines.discard(uid)
@@ -493,6 +523,9 @@ class ADView(discord.ui.View):
 
     @discord.ui.button(label="🔴 Decline (0)", style=discord.ButtonStyle.secondary, custom_id="decline")
     async def decline_btn(self, inter: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(inter.user, inter.guild.id):
+            await inter.response.send_message("❌ You are blacklisted and cannot participate in A/D messages.", ephemeral=True)
+            return
         uid = inter.user.id
         self.accepts.discard(uid)
         self.fairs.discard(uid)
@@ -520,6 +553,9 @@ class SkinSelectModal(discord.ui.Modal, title="Endorse Item Value"):
         self.sub_id = sub_id
 
     async def on_submit(self, interaction: discord.Interaction):
+        if is_blacklisted(interaction.user, interaction.guild.id):
+            await interaction.response.send_message("❌ You are blacklisted and cannot vote in trades.", ephemeral=True)
+            return
         if self.sub_id <= 0:
             await interaction.response.send_message("❌ This post is from an older bot version! Ask a moderator to run `/resend` on it.", ephemeral=True)
             return
@@ -581,6 +617,9 @@ class PublicTradeVotingView(discord.ui.View):
 
     @discord.ui.button(label="Accept / Increase", style=discord.ButtonStyle.green, emoji="🟢", custom_id="tsub_green")
     async def green_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(interaction.user, interaction.guild.id):
+            await interaction.response.send_message("❌ You are blacklisted and cannot vote in trades.", ephemeral=True)
+            return
         active_id = self.get_active_sub_id(interaction)
         if active_id <= 0:
             await interaction.response.send_message("❌ This post is broken from an older version! A moderator can fix it using `/resend`.", ephemeral=True)
@@ -589,6 +628,9 @@ class PublicTradeVotingView(discord.ui.View):
 
     @discord.ui.button(label="Fair / Keep", style=discord.ButtonStyle.secondary, emoji="🟡", custom_id="tsub_yellow")
     async def yellow_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(interaction.user, interaction.guild.id):
+            await interaction.response.send_message("❌ You are blacklisted and cannot vote in trades.", ephemeral=True)
+            return
         active_id = self.get_active_sub_id(interaction)
         if active_id <= 0:
             await interaction.response.send_message("❌ This post is broken from an older version! A moderator can fix it using `/resend`.", ephemeral=True)
@@ -597,6 +639,9 @@ class PublicTradeVotingView(discord.ui.View):
 
     @discord.ui.button(label="Decline / Lower", style=discord.ButtonStyle.red, emoji="🔴", custom_id="tsub_red")
     async def red_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if is_blacklisted(interaction.user, interaction.guild.id):
+            await interaction.response.send_message("❌ You are blacklisted and cannot vote in trades.", ephemeral=True)
+            return
         active_id = self.get_active_sub_id(interaction)
         if active_id <= 0:
             await interaction.response.send_message("❌ This post is broken from an older version! A moderator can fix it using `/resend`.", ephemeral=True)
@@ -810,6 +855,9 @@ async def help_cmd(interaction: discord.Interaction):
             value=(
                 "`/setvalue` — Set official Set Value, Demand (e.g. 8/8), and Category for a skin.\n"
                 "`/setvoterole [role]` — Set the required role needed to participate in community votes.\n"
+                "`/blacklistroleset [role]` — Set the role assigned to blacklisted users.\n"
+                "`/blacklist [user]` — Blacklist a user (assigns blacklist role and restricts actions).\n"
+                "`/postupdatelog [channel]` — Post the official bot update log to a channel.\n"
                 "`/clearvotevalue [skin]` — Reset a skin's voted value back to its Set Value and clear votes.\n"
                 "`/resend [messageid]` — Fix and resend a broken post from an older bot version.\n"
                 "`/aliasadd` — Add a shorthand nickname/abbreviation for a skin.\n"
@@ -833,6 +881,68 @@ async def info(interaction: discord.Interaction):
     embed.add_field(name="📅 Last Update", value=f"**{last_updated}**", inline=True)
     embed.add_field(name="📦 Total Items Tracked", value=f"**{total_skins}** skins", inline=True)
     await interaction.response.send_message(embed=embed)
+
+# --- UPDATE LOG COMMAND ---
+@bot.tree.command(name="postupdatelog", description="Moderator: Post the official bot update log and current version")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def postupdatelog(interaction: discord.Interaction, channel: discord.TextChannel):
+    embed = discord.Embed(
+        title=f"🚀 Update {BOT_VERSION}",
+        description="Here are the latest changes and improvements added to ValU Bot:",
+        color=discord.Color.green(),
+        timestamp=datetime.datetime.now()
+    )
+    embed.add_field(
+        name="V2.3.2",
+        value="• Added Blacklisting (`/blacklist` & `/blacklistroleset`) to restrict blacklisted users from voting, A/D polls, L/F listings, and trades.",
+        inline=False
+    )
+    embed.add_field(
+        name="V2.3.1",
+        value="• Added `/postupdatelog` for posting version release notes.",
+        inline=False
+    )
+    embed.add_field(
+        name="🗳️ Vote Creation System",
+        value="• Added `/votecreate` and `/comparevotecreate` with 48-hour timers and voter role gating.",
+        inline=False
+    )
+    embed.set_footer(text=f"ValU Bot • Last Updated {LAST_UPDATE_DATE}")
+
+    try:
+        await channel.send(embed=embed)
+        await interaction.response.send_message(f"✅ Update log successfully posted to {channel.mention}!", ephemeral=True)
+    except discord.Forbidden:
+        await interaction.response.send_message("❌ Bot lacks permission to send messages in that channel.", ephemeral=True)
+
+# --- BLACKLIST COMMANDS ---
+@bot.tree.command(name="blacklistroleset", description="Moderator: Set the role assigned to blacklisted users")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def blacklistroleset(interaction: discord.Interaction, role: discord.Role):
+    c.execute("REPLACE INTO blacklist_role_settings (guild_id, role_id) VALUES (?, ?)", (interaction.guild.id, role.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Blacklist role successfully set to {role.mention}.", ephemeral=True)
+
+@bot.tree.command(name="blacklist", description="Moderator: Give the blacklist role to a user")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def blacklist(interaction: discord.Interaction, user: discord.Member):
+    c.execute("SELECT role_id FROM blacklist_role_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    if not row:
+        await interaction.response.send_message("❌ No blacklist role has been configured yet! Run `/blacklistroleset [role]` first.", ephemeral=True)
+        return
+
+    role_id = row[0]
+    role = interaction.guild.get_role(role_id)
+    if not role:
+        await interaction.response.send_message("❌ The configured blacklist role no longer exists in this server. Please reconfigure it.", ephemeral=True)
+        return
+
+    try:
+        await user.add_roles(role, reason=f"Blacklisted by {interaction.user}")
+        await interaction.response.send_message(f"✅ Successfully blacklisted {user.mention} (assigned role {role.mention}).", ephemeral=True)
+    except discord.Forbidden:
+        await interaction.response.send_message("❌ Bot lacks permissions to assign roles to this user. Check role hierarchy.", ephemeral=True)
 
 # --- VOTE CREATION COMMANDS ---
 @bot.tree.command(name="setvoterole", description="Moderator: Set the required role for users to participate in community votes")
@@ -1085,6 +1195,9 @@ async def tradeblock(interaction: discord.Interaction, user: discord.Member):
 
 @bot.tree.command(name="trade", description="Open a private negotiation ticket channel with another user")
 async def trade(interaction: discord.Interaction, user: discord.Member):
+    if is_blacklisted(interaction.user, interaction.guild.id):
+        await interaction.response.send_message("❌ You are blacklisted and cannot open trade channels.", ephemeral=True)
+        return
     if user.id == interaction.user.id:
         await interaction.response.send_message("❌ You cannot trade with yourself.", ephemeral=True)
         return
@@ -1293,6 +1406,9 @@ async def value(interaction: discord.Interaction, skin: str):
 # --- W/F/L (A/D) POLL COMMAND ---
 @bot.tree.command(name="wfl", description="Post an Accept / Decline trade poll")
 async def wfl(interaction: discord.Interaction, my: str, their: str):
+    if is_blacklisted(interaction.user, interaction.guild.id):
+        await interaction.response.send_message("❌ You are blacklisted and cannot post A/D polls.", ephemeral=True)
+        return
     c.execute("SELECT wfl_channel_id FROM wfl_settings WHERE guild_id = ?", (interaction.guild.id,))
     setting = c.fetchone()
     target_channel = bot.get_channel(setting[0]) if setting else interaction.channel
@@ -1324,6 +1440,9 @@ async def process_lf_removal(interaction: discord.Interaction, listing_id: int):
 
 @bot.tree.command(name="lfcreate", description="Add your trade listing to the Looking For board with a required timer")
 async def lfcreate(interaction: discord.Interaction, have: str, looking: str, duration_minutes: int, extra_info: str = "None"):
+    if is_blacklisted(interaction.user, interaction.guild.id):
+        await interaction.response.send_message("❌ You are blacklisted and cannot post Looking For listings.", ephemeral=True)
+        return
     c.execute("SELECT lf_channel_id FROM lf_settings WHERE guild_id = ?", (interaction.guild.id,))
     if not c.fetchone():
         await interaction.response.send_message("❌ Moderators haven't set up the Looking For channel yet (`/lfchannelset`).", ephemeral=True)
@@ -1370,6 +1489,9 @@ async def tradesubmit(
     your_dna_offered: int = 0, 
     their_dna_offered: int = 0
 ):
+    if is_blacklisted(interaction.user, interaction.guild.id):
+        await interaction.response.send_message("❌ You are blacklisted and cannot submit trades.", ephemeral=True)
+        return
     c.execute("SELECT pub_channel_id, priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
     setting = c.fetchone()
     if not setting or not setting[0] or not setting[1]:
