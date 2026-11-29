@@ -18,7 +18,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.25"
+BOT_VERSION = "v2.26"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -64,6 +64,13 @@ c.execute('''CREATE TABLE IF NOT EXISTS trade_submissions
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, submitter_id INTEGER, submitter_name TEXT, image_url TEXT, status TEXT, weight REAL)''')
 c.execute('''CREATE TABLE IF NOT EXISTS votes 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, sub_id INTEGER, user_id INTEGER, skin_name TEXT, vote_type TEXT, impact_value REAL)''')
+
+try:
+    c.execute("ALTER TABLE votes ADD COLUMN impact_value REAL")
+    conn.commit()
+except sqlite3.OperationalError:
+    pass
+
 c.execute('''CREATE TABLE IF NOT EXISTS role_impacts 
              (guild_id INTEGER, role_id INTEGER PRIMARY KEY, impact_value REAL)''')
 c.execute('''CREATE TABLE IF NOT EXISTS trade_user_settings 
@@ -180,28 +187,20 @@ async def check_bloxlink(guild_id: int, user_id: int):
             return False, None
 
 def resolve_skin(name_input: str) -> tuple[str, list[str]]:
-    """
-    Resolves skin input. Returns (resolved_name, ambiguity_list).
-    If ambiguity_list has items, multiple skins matched the shorthand.
-    """
     key = name_input.lower().strip()
     
-    # 1. Check direct alias table
     c.execute("SELECT skin_name FROM skin_aliases WHERE alias = ?", (key,))
     row = c.fetchone()
     if row:
         return row[0], []
 
-    # 2. Check exact skin name match
     c.execute("SELECT name FROM skins WHERE name = ?", (key,))
     if c.fetchone():
         return key, []
 
-    # 3. Smart partial prefix/substring matching
     c.execute("SELECT name FROM skins")
     all_skins = [r[0] for r in c.fetchall()]
 
-    # Check for prefix or substring match
     matches = [s for s in all_skins if key in s]
     
     if len(matches) == 1:
