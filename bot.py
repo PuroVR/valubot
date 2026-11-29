@@ -1,5 +1,6 @@
 import os
 import io
+import json
 import sqlite3
 import datetime
 import asyncio
@@ -13,10 +14,11 @@ from dotenv import load_dotenv
 # Load variables from the .env file
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-GUILD_ID = int(os.getenv("GUILD_ID"))
+raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
+GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.1"
+BOT_VERSION = "v2.2"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -68,9 +70,88 @@ c.execute('''CREATE TABLE IF NOT EXISTS trade_user_settings
              (user_id INTEGER PRIMARY KEY, allow_trades INTEGER DEFAULT 1)''')
 c.execute('''CREATE TABLE IF NOT EXISTS trade_blocks 
              (user_id INTEGER, blocked_user_id INTEGER, PRIMARY KEY (user_id, blocked_user_id))''')
+c.execute('''CREATE TABLE IF NOT EXISTS active_trades 
+             (channel_id INTEGER PRIMARY KEY, message_id INTEGER, user1_id INTEGER, user2_id INTEGER, user1_offers TEXT, user2_offers TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS skin_aliases 
              (alias TEXT PRIMARY KEY, skin_name TEXT)''')
 conn.commit()
+
+# --- HELPER FUNCTIONS ---
+DEMAND_SCORES = {
+    "very low": 1,
+    "low": 2,
+    "medium": 3,
+    "mid": 3,
+    "high": 4,
+    "very high": 5
+}
+
+SCORE_TO_DEMAND = {
+    1: "Very Low",
+    2: "Low",
+    3: "Medium",
+    4: "High",
+    5: "Very High"
+}
+
+def calculate_offer_stats(skin_list: list):
+    if not skin_list:
+        return 0.0, 0.0, "N/A"
+    
+    total_set = 0.0
+    total_voted = 0.0
+    demand_sum = 0
+    valid_count = 0
+
+    for skin_key in skin_list:
+        c.execute("SELECT set_val, voted_val, demand FROM skins WHERE name = ?", (skin_key,))
+        row = c.fetchone()
+        if row:
+            total_set += row[0]
+            total_voted += row[1]
+            d_score = DEMAND_SCORES.get(row[2].lower().strip(), 3)
+            demand_sum += d_score
+            valid_count += 1
+
+    if valid_count == 0:
+        return 0.0, 0.0, "N/A"
+
+    avg_score = round(demand_sum / valid_count)
+    avg_demand = SCORE_TO_DEMAND.get(avg_score, "Medium")
+    return round(total_set, 1), round(total_voted, 1), avg_demand
+
+def build_trade_offer_embed(guild: discord.Guild, user1_id: int, user2_id: int, user1_offers: list, user2_offers: list):
+    u1 = guild.get_member(user1_id)
+    u2 = guild.get_member(user2_id)
+    u1_name = u1.display_name if u1 else "Player 1"
+    u2_name = u2.display_name if u2 else "Player 2"
+
+    u1_set, u1_voted, u1_demand = calculate_offer_stats(user1_offers)
+    u2_set, u2_voted, u2_demand = calculate_offer_stats(user2_offers)
+
+    u1_items_str = "\n".join([f"• {s.title()}" for s in user1_offers]) if user1_offers else "*No items added yet*"
+    u2_items_str = "\n".join([f"• {s.title()}" for s in user2_offers]) if user2_offers else "*No items added yet*"
+
+    embed = discord.Embed(title="⚖️ Live Trade Offer Calculator", description="Use `/addoffer` and `/removeoffer` to update your side of the trade.", color=discord.Color.blurple())
+    
+    u1_field = (
+        f"🛡️ **Total Set Value:** `{u1_set}`\n"
+        f"🗳️ **Total Voted Value:** `{u1_voted}`\n"
+        f"📊 **Average Demand:** `{u1_demand}`\n"
+        f"───────────────\n"
+        f"{u1_items_str}"
+    )
+    u2_field = (
+        f"🛡️ **Total Set Value:** `{u2_set}`\n"
+        f"🗳️ **Total Voted Value:** `{u2_voted}`\n"
+        f"📊 **Average Demand:** `{u2_demand}`\n"
+        f"───────────────\n"
+        f"{u2_items_str}"
+    )
+
+    embed.add_field(name=f"🟢 {u1_name}'s Offer", value=u1_field, inline=True)
+    embed.add_field(name=f"🔵 {u2_name}'s Offer", value=u2_field, inline=True)
+    return embed
 
 async def check_bloxlink(guild_id: int, user_id: int):
     if not BLOXLINK_API_KEY:
@@ -231,14 +312,17 @@ async def periodic_value_list_update():
 
 @bot.event
 async def on_ready():
-    guild = discord.Object(id=GUILD_ID)
-    bot.tree.copy_global_to(guild=guild)
-    await bot.tree.sync(guild=guild)
+    for g_id in GUILD_IDS:
+        guild = discord.Object(id=g_id)
+        bot.tree.copy_global_to(guild=guild)
+        await bot.tree.sync(guild=guild)
+        
     bot.tree.clear_commands(guild=None)
     await bot.tree.sync()
+    
     if not periodic_value_list_update.is_running():
         periodic_value_list_update.start()
-    print(f"Logged in as {bot.user} | ValU Bot ({BOT_VERSION})! Duplicates cleared and commands synced.")
+    print(f"Logged in as {bot.user} | ValU Bot ({BOT_VERSION})! Synced to {len(GUILD_IDS)} server(s).")
 
 # --- TRADE TICKET VIEW ---
 class TradeTicketView(discord.ui.View):
@@ -253,6 +337,8 @@ class TradeTicketView(discord.ui.View):
             await interaction.response.send_message("❌ Only the participants or a moderator can close this trade channel.", ephemeral=True)
             return
         
+        c.execute("DELETE FROM active_trades WHERE channel_id = ?", (interaction.channel.id,))
+        conn.commit()
         await interaction.response.send_message("🔒 Closing trade channel in 5 seconds...", ephemeral=True)
         await asyncio.sleep(5)
         await interaction.channel.delete()
@@ -321,14 +407,12 @@ async def trade(interaction: discord.Interaction, user: discord.Member):
         await interaction.response.send_message("❌ You cannot trade with a bot.", ephemeral=True)
         return
 
-    # Check if target allows trades
     c.execute("SELECT allow_trades FROM trade_user_settings WHERE user_id = ?", (user.id,))
     row = c.fetchone()
     if row and row[0] == 0:
         await interaction.response.send_message("❌ This user has disabled incoming trade requests.", ephemeral=True)
         return
 
-    # Check if target blocked this user
     c.execute("SELECT 1 FROM trade_blocks WHERE user_id = ? AND blocked_user_id = ?", (user.id, interaction.user.id))
     if c.fetchone():
         await interaction.response.send_message("❌ You have been blocked from trading with this user.", ephemeral=True)
@@ -336,7 +420,6 @@ async def trade(interaction: discord.Interaction, user: discord.Member):
 
     guild = interaction.guild
 
-    # Overwrite permissions: only bot, creator, target, and manage_channels can view
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(read_messages=False),
         guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True, manage_channels=True),
@@ -348,13 +431,101 @@ async def trade(interaction: discord.Interaction, user: discord.Member):
         channel_name = f"trade-{interaction.user.name}-{user.name}".lower()[:99]
         trade_channel = await guild.create_text_channel(name=channel_name, overwrites=overwrites)
         
-        embed = discord.Embed(title="🤝 Trade Negotiation Room", description=f"Private trade channel opened between {interaction.user.mention} and {user.mention}.", color=discord.Color.green())
+        header_embed = discord.Embed(title="🤝 Trade Negotiation Room", description=f"Private trade channel opened between {interaction.user.mention} and {user.mention}.", color=discord.Color.green())
         view = TradeTicketView(interaction.user.id, user.id)
-        
-        await trade_channel.send(content=f"{interaction.user.mention} {user.mention}", embed=embed, view=view)
+        await trade_channel.send(content=f"{interaction.user.mention} {user.mention}", embed=header_embed, view=view)
+
+        offer_embed = build_trade_offer_embed(guild, interaction.user.id, user.id, [], [])
+        offer_msg = await trade_channel.send(embed=offer_embed)
+
+        c.execute("INSERT INTO active_trades (channel_id, message_id, user1_id, user2_id, user1_offers, user2_offers) VALUES (?, ?, ?, ?, ?, ?)",
+                  (trade_channel.id, offer_msg.id, interaction.user.id, user.id, "[]", "[]"))
+        conn.commit()
+
         await interaction.response.send_message(f"✅ Trade channel created successfully: {trade_channel.mention}", ephemeral=True)
     except discord.Forbidden:
         await interaction.response.send_message("❌ Bot lacks permission to create channels. Please ensure the bot has the 'Manage Channels' permission.", ephemeral=True)
+
+@bot.tree.command(name="addoffer", description="Add a skin to your side of the trade inside an active trade channel")
+async def addoffer(interaction: discord.Interaction, skin: str):
+    c.execute("SELECT message_id, user1_id, user2_id, user1_offers, user2_offers FROM active_trades WHERE channel_id = ?", (interaction.channel.id,))
+    trade_row = c.fetchone()
+    if not trade_row:
+        await interaction.response.send_message("❌ This command can only be used inside an active `/trade` channel.", ephemeral=True)
+        return
+
+    msg_id, u1_id, u2_id, u1_json, u2_json = trade_row
+    if interaction.user.id not in [u1_id, u2_id]:
+        await interaction.response.send_message("❌ Only the trade participants can modify offers.", ephemeral=True)
+        return
+
+    skin_key = resolve_skin(skin)
+    c.execute("SELECT name FROM skins WHERE name = ?", (skin_key,))
+    if not c.fetchone():
+        await interaction.response.send_message(f"❌ Skin **{skin}** does not exist in the value list.", ephemeral=True)
+        return
+
+    u1_offers = json.loads(u1_json)
+    u2_offers = json.loads(u2_json)
+
+    if interaction.user.id == u1_id:
+        u1_offers.append(skin_key)
+    else:
+        u2_offers.append(skin_key)
+
+    c.execute("UPDATE active_trades SET user1_offers = ?, user2_offers = ? WHERE channel_id = ?",
+              (json.dumps(u1_offers), json.dumps(u2_offers), interaction.channel.id))
+    conn.commit()
+
+    updated_embed = build_trade_offer_embed(interaction.guild, u1_id, u2_id, u1_offers, u2_offers)
+    try:
+        offer_msg = await interaction.channel.fetch_message(msg_id)
+        await offer_msg.edit(embed=updated_embed)
+    except discord.NotFound:
+        new_msg = await interaction.channel.send(embed=updated_embed)
+        c.execute("UPDATE active_trades SET message_id = ? WHERE channel_id = ?", (new_msg.id, interaction.channel.id))
+        conn.commit()
+
+    await interaction.response.send_message(f"✅ Added **{skin_key.title()}** to your offer.", ephemeral=True)
+
+@bot.tree.command(name="removeoffer", description="Remove a skin from your side of the trade inside an active trade channel")
+async def removeoffer(interaction: discord.Interaction, skin: str):
+    c.execute("SELECT message_id, user1_id, user2_id, user1_offers, user2_offers FROM active_trades WHERE channel_id = ?", (interaction.channel.id,))
+    trade_row = c.fetchone()
+    if not trade_row:
+        await interaction.response.send_message("❌ This command can only be used inside an active `/trade` channel.", ephemeral=True)
+        return
+
+    msg_id, u1_id, u2_id, u1_json, u2_json = trade_row
+    if interaction.user.id not in [u1_id, u2_id]:
+        await interaction.response.send_message("❌ Only the trade participants can modify offers.", ephemeral=True)
+        return
+
+    skin_key = resolve_skin(skin)
+    u1_offers = json.loads(u1_json)
+    u2_offers = json.loads(u2_json)
+
+    target_list = u1_offers if interaction.user.id == u1_id else u2_offers
+    if skin_key not in target_list:
+        await interaction.response.send_message(f"❌ **{skin_key.title()}** is not currently in your offer.", ephemeral=True)
+        return
+
+    target_list.remove(skin_key)
+
+    c.execute("UPDATE active_trades SET user1_offers = ?, user2_offers = ? WHERE channel_id = ?",
+              (json.dumps(u1_offers), json.dumps(u2_offers), interaction.channel.id))
+    conn.commit()
+
+    updated_embed = build_trade_offer_embed(interaction.guild, u1_id, u2_id, u1_offers, u2_offers)
+    try:
+        offer_msg = await interaction.channel.fetch_message(msg_id)
+        await offer_msg.edit(embed=updated_embed)
+    except discord.NotFound:
+        new_msg = await interaction.channel.send(embed=updated_embed)
+        c.execute("UPDATE active_trades SET message_id = ? WHERE channel_id = ?", (new_msg.id, interaction.channel.id))
+        conn.commit()
+
+    await interaction.response.send_message(f"✅ Removed **{skin_key.title()}** from your offer.", ephemeral=True)
 
 # --- ECONOMY / SKIN COMMANDS ---
 @bot.tree.command(name="setvalue", description="Moderator: Set official Set Value of a skin with an optional category")
