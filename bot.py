@@ -19,7 +19,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.3.7"
+BOT_VERSION = "v2.3.8"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -894,7 +894,7 @@ async def help_cmd(interaction: discord.Interaction):
     )
     if interaction.user.guild_permissions.manage_messages:
         embed.add_field(
-            name="🛡️ Moderator Commands",
+            name="🛡️ Moderator Commands (Part 1)",
             value=(
                 "`/setvalue` — Set official Set Value, Demand (e.g. 8/8), and Category for a skin.\n"
                 "`/removevalue [skin]` — Permanently delete a skin from database, search, and live list.\n"
@@ -902,7 +902,13 @@ async def help_cmd(interaction: discord.Interaction):
                 "`/pollchannelset [channel]` — Set designated channel for prediction & comparison polls.\n"
                 "`/tradeimpactroleadd [role] [percentage]` — Configure role-based voting impact weights.\n"
                 "`/blacklistroleset [role]` — Set the role assigned to blacklisted users.\n"
-                "`/blacklist [user]` — Blacklist a user (assigns blacklist role and restricts actions).\n"
+                "`/blacklist [user]` — Blacklist a user (assigns blacklist role and restricts actions)."
+            ),
+            inline=False
+        )
+        embed.add_field(
+            name="🛡️ Moderator Commands (Part 2)",
+            value=(
                 "`/postupdatelog [channel]` — Post the official bot update log to a channel.\n"
                 "`/clearvotevalue [skin]` — Reset a skin's voted value back to its Set Value and clear votes.\n"
                 "`/resend [messageid]` — Fix and resend a broken post from an older bot version.\n"
@@ -939,6 +945,11 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         timestamp=datetime.datetime.now()
     )
     embed.add_field(
+        name="V2.3.8",
+        value="• Fixed Discord embed character limit error (50035) in `/help` by splitting Moderator Commands into two clean fields.",
+        inline=False
+    )
+    embed.add_field(
         name="V2.3.7",
         value="• Added `/removevalue` command to permanently delete skins from the database, search features, and live lists.",
         inline=False
@@ -946,16 +957,6 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed.add_field(
         name="V2.3.6",
         value="• Added **'Both Values are Fine'** as a neutral voting option in `/comparevotecreate` polls.",
-        inline=False
-    )
-    embed.add_field(
-        name="V2.3.5",
-        value="• Fixed poll voting impact bug so configured `/tradeimpactroleadd` values (e.g., `0.1`) are respected even for moderators/admins.",
-        inline=False
-    )
-    embed.add_field(
-        name="V2.3.4",
-        value="• Integrated role-based vote modifiers (`/tradeimpactroleadd`) directly into `/votecreate` predictions.",
         inline=False
     )
     embed.set_footer(text=f"ValU Bot • Last Updated {LAST_UPDATE_DATE}")
@@ -1405,7 +1406,6 @@ async def removevalue(interaction: discord.Interaction, skin: str):
         await interaction.response.send_message(f"❌ Exact skin name **'{skin}'** not found in the database. (Aliases are not accepted for this command).", ephemeral=True)
         return
     
-    # Delete from database tables
     c.execute("DELETE FROM skins WHERE name = ?", (skin_key,))
     c.execute("DELETE FROM history WHERE name = ?", (skin_key,))
     c.execute("DELETE FROM skin_aliases WHERE skin_name = ?", (skin_key,))
