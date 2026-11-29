@@ -7,7 +7,7 @@ import aiohttp
 import matplotlib.pyplot as plt
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 # Load variables from the .env file
@@ -16,7 +16,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID"))
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v1.92"
+BOT_VERSION = "v2.0"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -30,11 +30,9 @@ BLOXLINK_API_KEY = ""
 conn = sqlite3.connect("dino_values.db")
 c = conn.cursor()
 c.execute('''CREATE TABLE IF NOT EXISTS skins 
-             (name TEXT PRIMARY KEY, set_val REAL, voted_val REAL, demand TEXT)''')
+             (name TEXT PRIMARY KEY, set_val REAL, voted_val REAL, demand TEXT, category TEXT DEFAULT 'Uncategorized')''')
 c.execute('''CREATE TABLE IF NOT EXISTS history 
              (name TEXT, set_val REAL, voted_val REAL, date TEXT)''')
-c.execute('''CREATE TABLE IF NOT EXISTS settings 
-             (guild_id INTEGER PRIMARY KEY, sub_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS wfl_settings 
              (guild_id INTEGER PRIMARY KEY, wfl_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS lf_settings 
@@ -48,6 +46,14 @@ try:
 except sqlite3.OperationalError:
     pass
 
+try:
+    c.execute("ALTER TABLE skins ADD COLUMN category TEXT DEFAULT 'Uncategorized'")
+    conn.commit()
+except sqlite3.OperationalError:
+    pass
+
+c.execute('''CREATE TABLE IF NOT EXISTS valuelist_settings 
+             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
              (guild_id INTEGER PRIMARY KEY, pub_channel_id INTEGER, priv_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS trade_submissions 
@@ -167,6 +173,56 @@ async def update_lf_board(guild: discord.Guild):
     except Exception as e:
         print(f"Error updating LF board: {e}")
 
+async def update_valuelist_board(guild: discord.Guild):
+    c.execute("SELECT channel_id, message_id FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
+    setting = c.fetchone()
+    if not setting or not setting[0]:
+        return
+
+    channel_id, message_id = setting
+    channel = guild.get_channel(channel_id)
+    if not channel:
+        return
+
+    c.execute("SELECT name, set_val, voted_val, demand, category FROM skins ORDER BY voted_val DESC")
+    skins = c.fetchall()
+
+    embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
+    if not skins:
+        embed.description = "No skins tracked yet! Use `/setvalue` to add some."
+    else:
+        categories = {}
+        for name, set_val, voted_val, demand, cat in skins:
+            cat_name = cat if cat else "Uncategorized"
+            if cat_name not in categories:
+                categories[cat_name] = []
+            categories[cat_name].append(f"**{name.title()}** — Voted: `{voted_val}` | Set: `{set_val}` | Demand: `{demand}`")
+
+        for cat_name, items in categories.items():
+            embed.add_field(name=f"📁 {cat_name}", value="\n".join(items), inline=False)
+
+    embed.set_footer(text="Updates automatically every 5 minutes")
+
+    try:
+        if message_id:
+            try:
+                msg = await channel.fetch_message(message_id)
+                await msg.edit(embed=embed)
+                return
+            except discord.NotFound:
+                pass
+
+        msg = await channel.send(embed=embed)
+        c.execute("UPDATE valuelist_settings SET message_id = ? WHERE guild_id = ?", (msg.id, guild.id))
+        conn.commit()
+    except Exception as e:
+        print(f"Error updating value list board: {e}")
+
+@tasks.loop(minutes=5)
+async def periodic_value_list_update():
+    for guild_obj in bot.guilds:
+        await update_valuelist_board(guild_obj)
+
 @bot.event
 async def on_ready():
     guild = discord.Object(id=GUILD_ID)
@@ -174,6 +230,8 @@ async def on_ready():
     await bot.tree.sync(guild=guild)
     bot.tree.clear_commands(guild=None)
     await bot.tree.sync()
+    if not periodic_value_list_update.is_running():
+        periodic_value_list_update.start()
     print(f"Logged in as {bot.user} | ValU Bot ({BOT_VERSION})! Duplicates cleared and commands synced.")
 
 # --- BOT INFO & SETTINGS COMMANDS ---
@@ -191,13 +249,6 @@ async def info(interaction: discord.Interaction):
     embed.add_field(name="📦 Total Items Tracked", value=f"**{total_skins}** skins", inline=True)
     await interaction.response.send_message(embed=embed)
 
-@bot.tree.command(name="subchannelset", description="Set moderator channel for trade submissions")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def subchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
-    c.execute("REPLACE INTO settings (guild_id, sub_channel_id) VALUES (?, ?)", (interaction.guild.id, channel.id))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Trade submissions channel set to {channel.mention}.", ephemeral=True)
-
 @bot.tree.command(name="wflchannelset", description="Set designated channel for A/D trade requests")
 @app_commands.checks.has_permissions(manage_messages=True)
 async def wflchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
@@ -212,6 +263,14 @@ async def lfchannelset(interaction: discord.Interaction, channel: discord.TextCh
     conn.commit()
     await interaction.response.send_message(f"✅ L/F channel set to {channel.mention}. Posting board...", ephemeral=True)
     await update_lf_board(interaction.guild)
+
+@bot.tree.command(name="valuelistchannelset", description="Set persistent live updating value list channel")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def valuelistchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
+    c.execute("REPLACE INTO valuelist_settings (guild_id, channel_id, message_id) VALUES (?, ?, NULL)", (interaction.guild.id, channel.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Value list board channel set to {channel.mention}. Posting live list...", ephemeral=True)
+    await update_valuelist_board(interaction.guild)
 
 @bot.tree.command(name="tsubchannelsetpub", description="Set public channel for community trade voting posts")
 @app_commands.checks.has_permissions(manage_messages=True)
@@ -256,19 +315,21 @@ async def tradeimpactroleview(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 # --- ECONOMY / SKIN COMMANDS ---
-@bot.tree.command(name="setvalue", description="Moderator: Set official Set Value of a skin")
+@bot.tree.command(name="setvalue", description="Moderator: Set official Set Value of a skin with an optional category")
 @app_commands.checks.has_permissions(manage_messages=True)
-async def setvalue(interaction: discord.Interaction, skin: str, value: float, demand: str = "Medium"):
+async def setvalue(interaction: discord.Interaction, skin: str, value: float, demand: str = "Medium", category: str = "Uncategorized"):
     skin_key = resolve_skin(skin)
     today = datetime.date.today().strftime("%Y-%m-%d")
     c.execute("SELECT voted_val FROM skins WHERE name = ?", (skin_key,))
     row = c.fetchone()
     voted_val = row[0] if row else value
 
-    c.execute("REPLACE INTO skins (name, set_val, voted_val, demand) VALUES (?, ?, ?, ?)", (skin_key, value, voted_val, demand))
+    c.execute("REPLACE INTO skins (name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?)", (skin_key, value, voted_val, demand, category))
     c.execute("INSERT INTO history (name, set_val, voted_val, date) VALUES (?, ?, ?, ?)", (skin_key, value, voted_val, today))
     conn.commit()
-    await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}**.", ephemeral=True)
+    
+    await update_valuelist_board(interaction.guild)
+    await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}** under category **{category}**.", ephemeral=True)
 
 @bot.tree.command(name="aliasadd", description="Moderator: Add abbreviation or keyword for a skin")
 @app_commands.checks.has_permissions(manage_messages=True)
@@ -378,6 +439,7 @@ class SkinSelectModal(discord.ui.Modal, title="Endorse Item Value"):
                   (self.sub_id, interaction.user.id, skin_key, self.vote_type, effective_impact))
         conn.commit()
 
+        await update_valuelist_board(interaction.guild)
         await interaction.response.send_message(f"✅ Recorded your **{skin_key.title()}** {msg_text}! Voted value updated to **{new_voted}**.", ephemeral=True)
 
 class PublicTradeVotingView(discord.ui.View):
@@ -403,6 +465,7 @@ class PublicTradeVotingView(discord.ui.View):
             await interaction.response.send_message("❌ Only moderators can void posts.", ephemeral=True)
             return
         void_submission_votes(self.sub_id)
+        await update_valuelist_board(interaction.guild)
         for child in self.children:
             child.disabled = True
         await interaction.message.edit(view=self)
@@ -440,6 +503,7 @@ class PrivateModReviewView(discord.ui.View):
         if not interaction.user.guild_permissions.manage_messages:
             return
         void_submission_votes(self.sub_id)
+        await update_valuelist_board(interaction.guild)
         for child in self.children:
             child.disabled = True
         await interaction.message.edit(content=f"✖️ **Voided by {interaction.user.mention}** (Votes reverted).", view=self)
@@ -452,10 +516,10 @@ class PrivateModReviewView(discord.ui.View):
         void_submission_votes(self.sub_id)
         c.execute("DELETE FROM trade_submissions WHERE id = ?", (self.sub_id,))
         conn.commit()
+        await update_valuelist_board(interaction.guild)
         await interaction.message.delete()
         await interaction.response.send_message("🗑️ Submission deleted and votes reverted.", ephemeral=True)
 
-# --- EPHEMERAL PAGINATED BOARD VIEW FOR SEARCH/USER INTERACTION ---
 class EphemeralLFView(discord.ui.View):
     def __init__(self, listings, guild_name):
         super().__init__(timeout=180)
@@ -546,7 +610,6 @@ class LFBoardView(discord.ui.View):
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.page -= 1
         self.update_buttons()
-        # Ephemeral interaction response so clicking page turns doesn't chaos the public channel message
         await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
 
     @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="lf_next")
@@ -687,10 +750,6 @@ async def lfsearch(interaction: discord.Interaction, have: str = None, looking: 
 
 @bot.tree.command(name="lfremove", description="Remove one of your active trade listings using its ID number")
 async def lfremove(interaction: discord.Interaction, listing_id: int):
-    await process_lf_removal(interaction, listing_id)
-
-@bot.tree.command(name="lfdelete", description="Remove one of your active trade listings using its ID number")
-async def lfdelete(interaction: discord.Interaction, listing_id: int):
     await process_lf_removal(interaction, listing_id)
 
 # --- DETAILED TRADE SUBMISSION COMMAND ---
