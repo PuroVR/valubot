@@ -19,7 +19,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.3.4"
+BOT_VERSION = "v2.3.5"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -204,8 +204,6 @@ def is_blacklisted(member: discord.Member, guild_id: int) -> bool:
     return any(role.id == blacklist_role_id for role in member.roles)
 
 def get_user_vote_impact(guild: discord.Guild, member: discord.Member) -> float:
-    if member.guild_permissions.manage_messages:
-        return 1.0
     c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (guild.id,))
     rows = c.fetchall()
     highest_impact = 0.0
@@ -214,16 +212,18 @@ def get_user_vote_impact(guild: discord.Guild, member: discord.Member) -> float:
         if role and role in member.roles:
             if impact > highest_impact:
                 highest_impact = impact
-    if highest_impact == 0.0:
-        c.execute("SELECT role_id FROM vote_role_settings WHERE guild_id = ?", (guild.id,))
-        row = c.fetchone()
-        if not row:
-            return 0.2
-        required_role_id = row[0]
-        if any(role.id == required_role_id for role in member.roles):
-            return 0.2
-        return 0.0
-    return highest_impact
+    if highest_impact > 0.0:
+        return highest_impact
+    if member.guild_permissions.manage_messages:
+        return 1.0
+    c.execute("SELECT role_id FROM vote_role_settings WHERE guild_id = ?", (guild.id,))
+    row = c.fetchone()
+    if not row:
+        return 0.2
+    required_role_id = row[0]
+    if any(role.id == required_role_id for role in member.roles):
+        return 0.2
+    return 0.0
 
 def check_voter_permissions(interaction: discord.Interaction) -> bool:
     if is_blacklisted(interaction.user, interaction.guild.id):
@@ -243,7 +243,7 @@ def update_skin_value_delta(skin_name: str, delta: float):
     if not row:
         return
     set_val, old_voted = row
-    new_voted = max(0.1, round(old_voted + delta, 1))
+    new_voted = max(0.1, round(old_voted + delta, 2))
     today = datetime.date.today().strftime("%Y-%m-%d")
     c.execute("UPDATE skins SET voted_val = ? WHERE name = ?", (new_voted, skin_name))
     c.execute("INSERT INTO history (name, set_val, voted_val, date) VALUES (?, ?, ?, ?)", (skin_name, set_val, new_voted, today))
@@ -394,12 +394,11 @@ class SingleSkinVoteView(discord.ui.View):
         self.voted_users.add(interaction.user.id)
         
         impact = get_user_vote_impact(interaction.guild, interaction.user)
-        base_delta = 0.2 if not self.direction else (0.2 if self.direction == "rise" else -0.2)
-        delta = base_delta if impact == 0.2 else impact # Scale with impact role value if configured
+        delta = impact if (not self.direction or self.direction == "rise") else -impact
         
         update_skin_value_delta(self.skin_name, delta)
         await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message(f"✅ Vote recorded! Voted value adjusted by `{delta}`.", ephemeral=True)
+        await interaction.response.send_message(f"✅ Vote recorded! Voted value adjusted by `{delta:+.2f}`.", ephemeral=True)
 
     @discord.ui.button(label="Same", style=discord.ButtonStyle.secondary, custom_id="vote_same")
     async def same_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -435,12 +434,11 @@ class SingleSkinVoteView(discord.ui.View):
         self.voted_users.add(interaction.user.id)
         
         impact = get_user_vote_impact(interaction.guild, interaction.user)
-        base_delta = -0.2 if not self.direction else (-0.2 if self.direction == "rise" else 0.2)
-        delta = base_delta if impact == 0.2 else -impact if base_delta < 0 else impact
+        delta = -impact if (not self.direction or self.direction == "rise") else impact
         
         update_skin_value_delta(self.skin_name, delta)
         await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message(f"✅ Vote recorded! Voted value adjusted by `{delta}`.", ephemeral=True)
+        await interaction.response.send_message(f"✅ Vote recorded! Voted value adjusted by `{delta:+.2f}`.", ephemeral=True)
 
 class CompareSelect(discord.ui.Select):
     def __init__(self, skin1: str, skin2: str, parent_view):
@@ -628,10 +626,10 @@ class SkinSelectModal(discord.ui.Modal, title="Endorse Item Value"):
         set_val, old_voted, demand = skin_row
         effective_impact = impact * sub_weight
         if self.vote_type == "green":
-            new_voted = round(old_voted + effective_impact, 1)
+            new_voted = round(old_voted + effective_impact, 2)
             msg_text = "Accept (Increase) vote"
         elif self.vote_type == "red":
-            new_voted = max(0.1, round(old_voted - effective_impact, 1))
+            new_voted = max(0.1, round(old_voted - effective_impact, 2))
             msg_text = "Decline (Decrease) vote"
         else:
             new_voted = old_voted
@@ -935,6 +933,11 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         timestamp=datetime.datetime.now()
     )
     embed.add_field(
+        name="V2.3.5",
+        value="• Fixed poll voting impact bug so configured `/tradeimpactroleadd` values (e.g., `0.1`) are respected even for moderators/admins.",
+        inline=False
+    )
+    embed.add_field(
         name="V2.3.4",
         value="• Integrated role-based vote modifiers (`/tradeimpactroleadd`) directly into `/votecreate` predictions.",
         inline=False
@@ -952,11 +955,6 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed.add_field(
         name="V2.3.1",
         value="• Added `/postupdatelog` for posting version release notes.",
-        inline=False
-    )
-    embed.add_field(
-        name="🗳️ Vote Creation System",
-        value="• Added `/votecreate` and `/comparevotecreate` with 48-hour timers and voter role gating.",
         inline=False
     )
     embed.set_footer(text=f"ValU Bot • Last Updated {LAST_UPDATE_DATE}")
