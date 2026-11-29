@@ -16,7 +16,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID"))
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.0"
+BOT_VERSION = "v1.9"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
