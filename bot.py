@@ -19,7 +19,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.3.2"
+BOT_VERSION = "v2.3.4"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -51,6 +51,8 @@ c.execute('''CREATE TABLE IF NOT EXISTS history
              (name TEXT, set_val REAL, voted_val REAL, date TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS wfl_settings 
              (guild_id INTEGER PRIMARY KEY, wfl_channel_id INTEGER)''')
+c.execute('''CREATE TABLE IF NOT EXISTS poll_settings 
+             (guild_id INTEGER PRIMARY KEY, poll_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS lf_settings 
              (guild_id INTEGER PRIMARY KEY, lf_channel_id INTEGER, message_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS lf_listings 
@@ -201,6 +203,28 @@ def is_blacklisted(member: discord.Member, guild_id: int) -> bool:
     blacklist_role_id = row[0]
     return any(role.id == blacklist_role_id for role in member.roles)
 
+def get_user_vote_impact(guild: discord.Guild, member: discord.Member) -> float:
+    if member.guild_permissions.manage_messages:
+        return 1.0
+    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (guild.id,))
+    rows = c.fetchall()
+    highest_impact = 0.0
+    for role_id, impact in rows:
+        role = guild.get_role(role_id)
+        if role and role in member.roles:
+            if impact > highest_impact:
+                highest_impact = impact
+    if highest_impact == 0.0:
+        c.execute("SELECT role_id FROM vote_role_settings WHERE guild_id = ?", (guild.id,))
+        row = c.fetchone()
+        if not row:
+            return 0.2
+        required_role_id = row[0]
+        if any(role.id == required_role_id for role in member.roles):
+            return 0.2
+        return 0.0
+    return highest_impact
+
 def check_voter_permissions(interaction: discord.Interaction) -> bool:
     if is_blacklisted(interaction.user, interaction.guild.id):
         return False
@@ -344,6 +368,12 @@ class SingleSkinVoteView(discord.ui.View):
         self.ends_at = ends_at
         self.voted_users = set()
 
+        if not self.direction:
+            self.yes_btn.label = "Rise"
+            self.yes_btn.style = discord.ButtonStyle.green
+            self.no_btn.label = "Fall"
+            self.no_btn.style = discord.ButtonStyle.red
+
     def check_expired(self) -> bool:
         return datetime.datetime.now() > self.ends_at
 
@@ -362,9 +392,14 @@ class SingleSkinVoteView(discord.ui.View):
             await interaction.response.send_message("❌ You have already voted on this poll!", ephemeral=True)
             return
         self.voted_users.add(interaction.user.id)
-        update_skin_value_delta(self.skin_name, 0.2)
+        
+        impact = get_user_vote_impact(interaction.guild, interaction.user)
+        base_delta = 0.2 if not self.direction else (0.2 if self.direction == "rise" else -0.2)
+        delta = base_delta if impact == 0.2 else impact # Scale with impact role value if configured
+        
+        update_skin_value_delta(self.skin_name, delta)
         await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message("✅ Vote recorded! Voted value increased.", ephemeral=True)
+        await interaction.response.send_message(f"✅ Vote recorded! Voted value adjusted by `{delta}`.", ephemeral=True)
 
     @discord.ui.button(label="Same", style=discord.ButtonStyle.secondary, custom_id="vote_same")
     async def same_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -398,9 +433,14 @@ class SingleSkinVoteView(discord.ui.View):
             await interaction.response.send_message("❌ You have already voted on this poll!", ephemeral=True)
             return
         self.voted_users.add(interaction.user.id)
-        update_skin_value_delta(self.skin_name, -0.2)
+        
+        impact = get_user_vote_impact(interaction.guild, interaction.user)
+        base_delta = -0.2 if not self.direction else (-0.2 if self.direction == "rise" else 0.2)
+        delta = base_delta if impact == 0.2 else -impact if base_delta < 0 else impact
+        
+        update_skin_value_delta(self.skin_name, delta)
         await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message("✅ Vote recorded! Voted value decreased.", ephemeral=True)
+        await interaction.response.send_message(f"✅ Vote recorded! Voted value adjusted by `{delta}`.", ephemeral=True)
 
 class CompareSelect(discord.ui.Select):
     def __init__(self, skin1: str, skin2: str, parent_view):
@@ -855,6 +895,8 @@ async def help_cmd(interaction: discord.Interaction):
             value=(
                 "`/setvalue` — Set official Set Value, Demand (e.g. 8/8), and Category for a skin.\n"
                 "`/setvoterole [role]` — Set the required role needed to participate in community votes.\n"
+                "`/pollchannelset [channel]` — Set designated channel for prediction & comparison polls.\n"
+                "`/tradeimpactroleadd [role] [percentage]` — Configure role-based voting impact weights.\n"
                 "`/blacklistroleset [role]` — Set the role assigned to blacklisted users.\n"
                 "`/blacklist [user]` — Blacklist a user (assigns blacklist role and restricts actions).\n"
                 "`/postupdatelog [channel]` — Post the official bot update log to a channel.\n"
@@ -893,8 +935,18 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         timestamp=datetime.datetime.now()
     )
     embed.add_field(
+        name="V2.3.4",
+        value="• Integrated role-based vote modifiers (`/tradeimpactroleadd`) directly into `/votecreate` predictions.",
+        inline=False
+    )
+    embed.add_field(
+        name="V2.3.3",
+        value="• Added `/pollchannelset` for designated poll channels.\n• Updated `/votecreate` so leaving rise/fall optional dynamically sets buttons to Rise/Same/Fall.",
+        inline=False
+    )
+    embed.add_field(
         name="V2.3.2",
-        value="• Added Blacklisting (`/blacklist` & `/blacklistroleset`) to restrict blacklisted users from voting, A/D polls, L/F listings, and trades.",
+        value="• Added Blacklisting (`/blacklist` & `/blacklistroleset`).",
         inline=False
     )
     embed.add_field(
@@ -944,6 +996,14 @@ async def blacklist(interaction: discord.Interaction, user: discord.Member):
     except discord.Forbidden:
         await interaction.response.send_message("❌ Bot lacks permissions to assign roles to this user. Check role hierarchy.", ephemeral=True)
 
+# --- POLL CHANNEL SETTING ---
+@bot.tree.command(name="pollchannelset", description="Moderator: Set designated channel for prediction and comparison polls")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def pollchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
+    c.execute("REPLACE INTO poll_settings (guild_id, poll_channel_id) VALUES (?, ?)", (interaction.guild.id, channel.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Poll channel set to {channel.mention}.", ephemeral=True)
+
 # --- VOTE CREATION COMMANDS ---
 @bot.tree.command(name="setvoterole", description="Moderator: Set the required role for users to participate in community votes")
 @app_commands.checks.has_permissions(manage_messages=True)
@@ -958,7 +1018,7 @@ async def setvoterole(interaction: discord.Interaction, role: discord.Role):
     app_commands.Choice(name="Rise", value="rise"),
     app_commands.Choice(name="Fall", value="fall")
 ])
-async def votecreate(interaction: discord.Interaction, skin: str, rise_or_fall: str):
+async def votecreate(interaction: discord.Interaction, skin: str, rise_or_fall: str = None):
     resolved_skin, ambiguous_list = resolve_skin(skin)
     if ambiguous_list:
         matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
@@ -970,18 +1030,25 @@ async def votecreate(interaction: discord.Interaction, skin: str, rise_or_fall: 
         await interaction.response.send_message(f"❌ Skin **{skin}** does not exist in the database! Add it with `/setvalue` first.", ephemeral=True)
         return
 
+    c.execute("SELECT poll_channel_id FROM poll_settings WHERE guild_id = ?", (interaction.guild.id,))
+    poll_setting = c.fetchone()
+    target_channel = interaction.guild.get_channel(poll_setting[0]) if poll_setting and poll_setting[0] else interaction.channel
+
     ends_at = datetime.datetime.now() + datetime.timedelta(hours=48)
     timestamp_str = f"<t:{int(ends_at.timestamp())}:R>"
 
-    embed = discord.Embed(
-        title=f"📊 Market Prediction Poll: {resolved_skin.title()}",
-        description=f"Will **{resolved_skin.title()}** **{rise_or_fall.upper()}** in value?\n\n⏳ **Expires:** {timestamp_str} (48 hours)",
-        color=discord.Color.gold()
-    )
+    if rise_or_fall:
+        title_str = f"📊 Market Prediction Poll: {resolved_skin.title()}"
+        desc_str = f"Will **{resolved_skin.title()}** **{rise_or_fall.upper()}** in value?\n\n⏳ **Expires:** {timestamp_str} (48 hours)"
+    else:
+        title_str = f"📊 Market Prediction Poll: {resolved_skin.title()}"
+        desc_str = f"Do you think **{resolved_skin.title()}** will **rise** or **fall** in value?\n\n⏳ **Expires:** {timestamp_str} (48 hours)"
+
+    embed = discord.Embed(title=title_str, description=desc_str, color=discord.Color.gold())
 
     view = SingleSkinVoteView(resolved_skin, rise_or_fall, ends_at)
-    await interaction.channel.send(embed=embed, view=view)
-    await interaction.response.send_message(f"✅ Successfully created prediction poll for **{resolved_skin.title()}**!", ephemeral=True)
+    await target_channel.send(embed=embed, view=view)
+    await interaction.response.send_message(f"✅ Successfully created prediction poll for **{resolved_skin.title()}** in {target_channel.mention}!", ephemeral=True)
 
 @bot.tree.command(name="comparevotecreate", description="Moderator: Create a head-to-head comparison poll between two skins (48-hour limit)")
 @app_commands.checks.has_permissions(manage_messages=True)
@@ -1004,6 +1071,10 @@ async def comparevotecreate(interaction: discord.Interaction, skin1: str, skin2:
         await interaction.response.send_message("❌ One or both skins do not exist in the database.", ephemeral=True)
         return
 
+    c.execute("SELECT poll_channel_id FROM poll_settings WHERE guild_id = ?", (interaction.guild.id,))
+    poll_setting = c.fetchone()
+    target_channel = interaction.guild.get_channel(poll_setting[0]) if poll_setting and poll_setting[0] else interaction.channel
+
     ends_at = datetime.datetime.now() + datetime.timedelta(hours=48)
     timestamp_str = f"<t:{int(ends_at.timestamp())}:R>"
 
@@ -1024,8 +1095,8 @@ async def comparevotecreate(interaction: discord.Interaction, skin1: str, skin2:
     )
 
     view = CompareSkinVoteView(res1, res2, ends_at)
-    await interaction.channel.send(embed=embed, view=view)
-    await interaction.response.send_message(f"✅ Successfully created comparison poll between **{res1.title()}** and **{res2.title()}**!", ephemeral=True)
+    await target_channel.send(embed=embed, view=view)
+    await interaction.response.send_message(f"✅ Successfully created comparison poll between **{res1.title()}** and **{res2.title()}** in {target_channel.mention}!", ephemeral=True)
 
 # --- RESEND BROKEN POST COMMAND ---
 @bot.tree.command(name="resend", description="Moderator: Resend a broken bot message from an older version (or delete if unrecoverable)")
