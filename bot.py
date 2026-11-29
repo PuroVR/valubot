@@ -47,7 +47,7 @@ try:
     c.execute("ALTER TABLE lf_listings ADD COLUMN expires_at TEXT")
     conn.commit()
 except sqlite3.OperationalError:
-    pass # Column already exists
+    pass
 
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
              (guild_id INTEGER PRIMARY KEY, pub_channel_id INTEGER, priv_channel_id INTEGER)''')
@@ -160,7 +160,7 @@ async def update_lf_board(guild: discord.Guild):
                 await msg.edit(embed=embed, view=view)
                 return
             except discord.NotFound:
-                pass # Message was deleted, send a new one below
+                pass
 
         msg = await channel.send(embed=embed, view=view)
         c.execute("UPDATE lf_settings SET message_id = ? WHERE guild_id = ?", (msg.id, guild.id))
@@ -580,7 +580,24 @@ async def wfl(interaction: discord.Interaction, my: str, their: str):
     else:
         await interaction.response.send_message(embed=embed, view=view)
 
-# --- LOOKING FOR COMMANDS (/lfcreate & /lfremove / lfdelete) ---
+# --- LOOKING FOR COMMANDS HELPER & COMMANDS ---
+async def process_lf_removal(interaction: discord.Interaction, listing_id: int):
+    c.execute("SELECT user_id FROM lf_listings WHERE id = ? AND guild_id = ?", (listing_id, interaction.guild.id))
+    row = c.fetchone()
+    if not row:
+        await interaction.response.send_message("❌ Listing ID not found or already expired/removed.", ephemeral=True)
+        return
+    
+    if row[0] != interaction.user.id and not interaction.user.guild_permissions.manage_messages:
+        await interaction.response.send_message("❌ You can only remove your own listings (unless you are a moderator).", ephemeral=True)
+        return
+
+    c.execute("DELETE FROM lf_listings WHERE id = ?", (listing_id,))
+    conn.commit()
+
+    await interaction.response.send_message(f"✅ Listing #{listing_id} has been removed.", ephemeral=True)
+    await update_lf_board(interaction.guild)
+
 @bot.tree.command(name="lfcreate", description="Add your trade listing to the Looking For board with an expiration time")
 async def lfcreate(interaction: discord.Interaction, have: str, looking: str, duration_minutes: int = 60, extra_info: str = "None"):
     c.execute("SELECT lf_channel_id FROM lf_settings WHERE guild_id = ?", (interaction.guild.id,))
@@ -599,25 +616,11 @@ async def lfcreate(interaction: discord.Interaction, have: str, looking: str, du
 
 @bot.tree.command(name="lfremove", description="Remove one of your active trade listings using its ID number")
 async def lfremove(interaction: discord.Interaction, listing_id: int):
-    c.execute("SELECT user_id FROM lf_listings WHERE id = ? AND guild_id = ?", (listing_id, interaction.guild.id))
-    row = c.fetchone()
-    if not row:
-        await interaction.response.send_message("❌ Listing ID not found.", ephemeral=True)
-        return
-    
-    if row[0] != interaction.user.id and not interaction.user.guild_permissions.manage_messages:
-        await interaction.response.send_message("❌ You can only remove your own listings (unless you are a moderator).", ephemeral=True)
-        return
+    await process_lf_removal(interaction, listing_id)
 
-    c.execute("DELETE FROM lf_listings WHERE id = ?", (listing_id,))
-    conn.commit()
-
-    await interaction.response.send_message(f"✅ Listing #{listing_id} has been removed.", ephemeral=True)
-    await update_lf_board(interaction.guild)
-
-@bot.tree.command(name="lfdelete", description="Alias for lfremove")
+@bot.tree.command(name="lfdelete", description="Remove one of your active trade listings using its ID number")
 async def lfdelete(interaction: discord.Interaction, listing_id: int):
-    await lfremove.callback(self=None, interaction=interaction, listing_id=listing_id)
+    await process_lf_removal(interaction, listing_id)
 
 # --- DETAILED TRADE SUBMISSION COMMAND ---
 @bot.tree.command(name="tradesubmit", description="Submit a trade screenshot with complete details for community valuation")
