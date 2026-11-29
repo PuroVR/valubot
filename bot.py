@@ -18,7 +18,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.23"
+BOT_VERSION = "v2.25"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -84,19 +84,16 @@ def parse_demand_value(demand_str: str) -> float:
     
     clean_str = demand_str.lower().strip()
     
-    # Handle fraction formats like "8/8" or "5 / 8"
     if "/" in clean_str:
         try:
             parts = clean_str.split("/")
             numerator = float(parts[0].strip())
             denominator = float(parts[1].strip())
             if denominator > 0:
-                # Normalize to an 8-point scale if denominator is different (e.g. 4/5 -> x/8)
                 return round((numerator / denominator) * 8.0, 1)
         except ValueError:
             pass
 
-    # Handle legacy word mappings scaled to 8
     word_map = {
         "very low": 1.0,
         "low": 2.5,
@@ -108,7 +105,6 @@ def parse_demand_value(demand_str: str) -> float:
     if clean_str in word_map:
         return word_map[clean_str]
 
-    # Try parsing as a raw float
     try:
         return float(clean_str)
     except ValueError:
@@ -183,22 +179,48 @@ async def check_bloxlink(guild_id: int, user_id: int):
                 return True, data.get("robloxID")
             return False, None
 
-def resolve_skin(name_input: str) -> str:
+def resolve_skin(name_input: str) -> tuple[str, list[str]]:
+    """
+    Resolves skin input. Returns (resolved_name, ambiguity_list).
+    If ambiguity_list has items, multiple skins matched the shorthand.
+    """
     key = name_input.lower().strip()
+    
+    # 1. Check direct alias table
     c.execute("SELECT skin_name FROM skin_aliases WHERE alias = ?", (key,))
     row = c.fetchone()
     if row:
-        return row[0]
-    return key
+        return row[0], []
 
-def validate_skin_list(skin_string: str) -> tuple[bool, str]:
+    # 2. Check exact skin name match
+    c.execute("SELECT name FROM skins WHERE name = ?", (key,))
+    if c.fetchone():
+        return key, []
+
+    # 3. Smart partial prefix/substring matching
+    c.execute("SELECT name FROM skins")
+    all_skins = [r[0] for r in c.fetchall()]
+
+    # Check for prefix or substring match
+    matches = [s for s in all_skins if key in s]
+    
+    if len(matches) == 1:
+        return matches[0], []
+    elif len(matches) > 1:
+        return "", matches
+
+    return key, []
+
+def validate_skin_list(skin_string: str) -> tuple[bool, str, list[str]]:
     skin_names = [s.strip() for s in skin_string.split(",")]
     for name in skin_names:
-        key = resolve_skin(name)
-        c.execute("SELECT name FROM skins WHERE name = ?", (key,))
+        resolved, ambiguous = resolve_skin(name)
+        if ambiguous:
+            return False, f"Ambiguous: {name}", ambiguous
+        c.execute("SELECT name FROM skins WHERE name = ?", (resolved,))
         if not c.fetchone():
-            return False, name
-    return True, ""
+            return False, name, []
+    return True, "", []
 
 def get_user_vote_impact(guild: discord.Guild, member: discord.Member) -> float:
     if member.guild_permissions.manage_messages:
@@ -404,6 +426,7 @@ async def help_cmd(interaction: discord.Interaction):
             name="🛡️ Moderator Commands",
             value=(
                 "`/setvalue` — Set official Set Value, Demand (e.g. 8/8), and Category for a skin.\n"
+                "`/clearvotevalue [skin]` — Reset a skin's voted value back to its Set Value and clear votes.\n"
                 "`/aliasadd` — Add a shorthand nickname/abbreviation for a skin.\n"
                 "`/valuelistchannelset` — Set the live-updating value list board channel.\n"
                 "`/wflchannelset` / `/lfchannelset` — Set designated poll and L/F board channels.\n"
@@ -572,8 +595,13 @@ async def addoffer(interaction: discord.Interaction, skin: str):
         await interaction.response.send_message("❌ Only the trade participants can modify offers.", ephemeral=True)
         return
 
-    skin_key = resolve_skin(skin)
-    c.execute("SELECT name FROM skins WHERE name = ?", (skin_key,))
+    resolved_skin, ambiguous_list = resolve_skin(skin)
+    if ambiguous_list:
+        matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
+        await interaction.response.send_message(f"❌ Shorthand **'{skin}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+        return
+
+    c.execute("SELECT name FROM skins WHERE name = ?", (resolved_skin,))
     if not c.fetchone():
         await interaction.response.send_message(f"❌ Skin **{skin}** does not exist in the value list.", ephemeral=True)
         return
@@ -582,9 +610,9 @@ async def addoffer(interaction: discord.Interaction, skin: str):
     u2_offers = json.loads(u2_json)
 
     if interaction.user.id == u1_id:
-        u1_offers.append(skin_key)
+        u1_offers.append(resolved_skin)
     else:
-        u2_offers.append(skin_key)
+        u2_offers.append(resolved_skin)
 
     c.execute("UPDATE active_trades SET user1_offers = ?, user2_offers = ? WHERE channel_id = ?",
               (json.dumps(u1_offers), json.dumps(u2_offers), interaction.channel.id))
@@ -599,7 +627,7 @@ async def addoffer(interaction: discord.Interaction, skin: str):
         c.execute("UPDATE active_trades SET message_id = ? WHERE channel_id = ?", (new_msg.id, interaction.channel.id))
         conn.commit()
 
-    await interaction.response.send_message(f"✅ Added **{skin_key.title()}** to your offer.", ephemeral=True)
+    await interaction.response.send_message(f"✅ Added **{resolved_skin.title()}** to your offer.", ephemeral=True)
 
 @bot.tree.command(name="removeoffer", description="Remove a skin from your side of the trade inside an active trade channel")
 async def removeoffer(interaction: discord.Interaction, skin: str):
@@ -614,16 +642,21 @@ async def removeoffer(interaction: discord.Interaction, skin: str):
         await interaction.response.send_message("❌ Only the trade participants can modify offers.", ephemeral=True)
         return
 
-    skin_key = resolve_skin(skin)
+    resolved_skin, ambiguous_list = resolve_skin(skin)
+    if ambiguous_list:
+        matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
+        await interaction.response.send_message(f"❌ Shorthand **'{skin}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+        return
+
     u1_offers = json.loads(u1_json)
     u2_offers = json.loads(u2_json)
 
     target_list = u1_offers if interaction.user.id == u1_id else u2_offers
-    if skin_key not in target_list:
-        await interaction.response.send_message(f"❌ **{skin_key.title()}** is not currently in your offer.", ephemeral=True)
+    if resolved_skin not in target_list:
+        await interaction.response.send_message(f"❌ **{resolved_skin.title()}** is not currently in your offer.", ephemeral=True)
         return
 
-    target_list.remove(skin_key)
+    target_list.remove(resolved_skin)
 
     c.execute("UPDATE active_trades SET user1_offers = ?, user2_offers = ? WHERE channel_id = ?",
               (json.dumps(u1_offers), json.dumps(u2_offers), interaction.channel.id))
@@ -638,13 +671,13 @@ async def removeoffer(interaction: discord.Interaction, skin: str):
         c.execute("UPDATE active_trades SET message_id = ? WHERE channel_id = ?", (new_msg.id, interaction.channel.id))
         conn.commit()
 
-    await interaction.response.send_message(f"✅ Removed **{skin_key.title()}** from your offer.", ephemeral=True)
+    await interaction.response.send_message(f"✅ Removed **{resolved_skin.title()}** from your offer.", ephemeral=True)
 
 # --- ECONOMY / SKIN COMMANDS ---
 @bot.tree.command(name="setvalue", description="Moderator: Set official Set Value of a skin with demand (e.g. 8/8) and category")
 @app_commands.checks.has_permissions(manage_messages=True)
 async def setvalue(interaction: discord.Interaction, skin: str, value: float, demand: str = "8/8", category: str = "Uncategorized"):
-    skin_key = resolve_skin(skin)
+    skin_key = skin.lower().strip()
     today = datetime.date.today().strftime("%Y-%m-%d")
     c.execute("SELECT voted_val FROM skins WHERE name = ?", (skin_key,))
     row = c.fetchone()
@@ -657,30 +690,66 @@ async def setvalue(interaction: discord.Interaction, skin: str, value: float, de
     await update_valuelist_board(interaction.guild)
     await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}** (Demand: `{demand}`) under category **{category}**.", ephemeral=True)
 
+@bot.tree.command(name="clearvotevalue", description="Moderator: Reset a skin's voted value back to its Set Value and clear votes")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def clearvotevalue(interaction: discord.Interaction, skin: str):
+    resolved_skin, ambiguous_list = resolve_skin(skin)
+    if ambiguous_list:
+        matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
+        await interaction.response.send_message(f"❌ Shorthand **'{skin}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+        return
+
+    c.execute("SELECT set_val FROM skins WHERE name = ?", (resolved_skin,))
+    row = c.fetchone()
+    if not row:
+        await interaction.response.send_message(f"❌ Skin **{skin}** not found in the database.", ephemeral=True)
+        return
+
+    set_val = row[0]
+    today = datetime.date.today().strftime("%Y-%m-%d")
+
+    c.execute("UPDATE skins SET voted_val = ? WHERE name = ?", (set_val, resolved_skin))
+    c.execute("INSERT INTO history (name, set_val, voted_val, date) VALUES (?, ?, ?, ?)", (resolved_skin, set_val, set_val, today))
+    c.execute("DELETE FROM votes WHERE skin_name = ?", (resolved_skin,))
+    conn.commit()
+
+    await update_valuelist_board(interaction.guild)
+    await interaction.response.send_message(f"✅ Successfully cleared and reset voted value for **{resolved_skin.title()}** back to its Set Value (`{set_val}`).", ephemeral=True)
+
 @bot.tree.command(name="aliasadd", description="Moderator: Add abbreviation or keyword for a skin")
 @app_commands.checks.has_permissions(manage_messages=True)
 async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
-    skin_key = resolve_skin(skin)
+    resolved_skin, ambiguous_list = resolve_skin(skin)
+    if ambiguous_list:
+        matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
+        await interaction.response.send_message(f"❌ Shorthand **'{skin}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+        return
+
     alias_key = alias.lower().strip()
-    c.execute("SELECT name FROM skins WHERE name = ?", (skin_key,))
+    c.execute("SELECT name FROM skins WHERE name = ?", (resolved_skin,))
     if not c.fetchone():
         await interaction.response.send_message(f"❌ Skin **{skin}** doesn't exist yet.", ephemeral=True)
         return
-    c.execute("REPLACE INTO skin_aliases (alias, skin_name) VALUES (?, ?)", (alias_key, skin_key))
+    c.execute("REPLACE INTO skin_aliases (alias, skin_name) VALUES (?, ?)", (alias_key, resolved_skin))
     conn.commit()
-    await interaction.response.send_message(f"✅ Added abbreviation **{alias_key}** for skin **{skin_key.title()}**.", ephemeral=True)
+    await interaction.response.send_message(f"✅ Added abbreviation **{alias_key}** for skin **{resolved_skin.title()}**.", ephemeral=True)
 
 @bot.tree.command(name="value", description="Check a skin's Set Value, Voted Value, and history graph")
 async def value(interaction: discord.Interaction, skin: str):
-    skin_key = resolve_skin(skin)
-    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE name = ?", (skin_key,))
+    resolved_skin, ambiguous_list = resolve_skin(skin)
+    if ambiguous_list:
+        matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
+        await interaction.response.send_message(f"❌ Shorthand **'{skin}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+        return
+
+    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE name = ?", (resolved_skin,))
     row = c.fetchone()
     if not row:
         await interaction.response.send_message(f"❌ Skin **{skin}** not found.", ephemeral=True)
         return
 
     set_val, voted_val, demand = row
-    c.execute("SELECT date, set_val, voted_val FROM history WHERE name = ?", (skin_key,))
+    c.execute("SELECT date, set_val, voted_val FROM history WHERE name = ?", (resolved_skin,))
     hist = c.fetchall()
     dates = [h[0] for h in hist]
     set_vals = [h[1] for h in hist]
@@ -689,7 +758,7 @@ async def value(interaction: discord.Interaction, skin: str):
     plt.figure(figsize=(6, 3))
     plt.plot(dates, set_vals, marker='o', color='#2ecc71', linewidth=2, label='Set Value')
     plt.plot(dates, voted_vals, marker='s', color='#3498db', linestyle='--', linewidth=2, label='Voted Value')
-    plt.title(f"{skin_key.title()} Value History")
+    plt.title(f"{resolved_skin.title()} Value History")
     plt.ylabel("Value")
     plt.legend()
     plt.grid(True, linestyle=':', alpha=0.5)
@@ -701,7 +770,7 @@ async def value(interaction: discord.Interaction, skin: str):
     plt.close()
 
     file = discord.File(buf, filename="graph.png")
-    embed = discord.Embed(title=f"🦖 {skin_key.title()}", color=discord.Color.green())
+    embed = discord.Embed(title=f"🦖 {resolved_skin.title()}", color=discord.Color.green())
     embed.add_field(name="🛡️ Set Value", value=f"**{set_val}**", inline=True)
     embed.add_field(name="🗳️ Voted Value", value=f"**{voted_val}**", inline=True)
     embed.add_field(name="📊 Demand", value=demand, inline=True)
@@ -737,8 +806,13 @@ class SkinSelectModal(discord.ui.Modal, title="Endorse Item Value"):
             await interaction.response.send_message("❌ This submission has been voided by moderators.", ephemeral=True)
             return
 
-        skin_key = resolve_skin(self.skin_input.value)
-        c.execute("SELECT set_val, voted_val, demand FROM skins WHERE name = ?", (skin_key,))
+        resolved_skin, ambiguous_list = resolve_skin(self.skin_input.value)
+        if ambiguous_list:
+            matches_str = ", ".join([f"**{m.title()}**" for m in ambiguous_list])
+            await interaction.response.send_message(f"❌ Shorthand **'{self.skin_input.value}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+            return
+
+        c.execute("SELECT set_val, voted_val, demand FROM skins WHERE name = ?", (resolved_skin,))
         skin_row = c.fetchone()
         if not skin_row:
             await interaction.response.send_message(f"❌ Skin **{self.skin_input.value}** not found in database.", ephemeral=True)
@@ -758,14 +832,14 @@ class SkinSelectModal(discord.ui.Modal, title="Endorse Item Value"):
             msg_text = "Fair (Neutral) vote"
 
         today = datetime.date.today().strftime("%Y-%m-%d")
-        c.execute("UPDATE skins SET voted_val = ? WHERE name = ?", (new_voted, skin_key))
-        c.execute("INSERT INTO history (name, set_val, voted_val, date) VALUES (?, ?, ?, ?)", (skin_key, set_val, new_voted, today))
+        c.execute("UPDATE skins SET voted_val = ? WHERE name = ?", (new_voted, resolved_skin))
+        c.execute("INSERT INTO history (name, set_val, voted_val, date) VALUES (?, ?, ?, ?)", (resolved_skin, set_val, new_voted, today))
         c.execute("INSERT INTO votes (sub_id, user_id, skin_name, vote_type, impact_value) VALUES (?, ?, ?, ?, ?)", 
-                  (self.sub_id, interaction.user.id, skin_key, self.vote_type, effective_impact))
+                  (self.sub_id, interaction.user.id, resolved_skin, self.vote_type, effective_impact))
         conn.commit()
 
         await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message(f"✅ Recorded your **{skin_key.title()}** {msg_text}! Voted value updated to **{new_voted}**.", ephemeral=True)
+        await interaction.response.send_message(f"✅ Recorded your **{resolved_skin.title()}** {msg_text}! Voted value updated to **{new_voted}**.", ephemeral=True)
 
 class PublicTradeVotingView(discord.ui.View):
     def __init__(self, sub_id: int):
@@ -1096,14 +1170,22 @@ async def tradesubmit(
         await interaction.response.send_message("❌ Moderators have not set up the public and private trade channels yet (`/tsubchannelsetpub` & `/tsubchannelsetpriv`).", ephemeral=True)
         return
 
-    valid_y, bad_y = validate_skin_list(your_skins)
+    valid_y, bad_y, amb_y = validate_skin_list(your_skins)
     if not valid_y:
-        await interaction.response.send_message(f"❌ Skin **'{bad_y}'** in your skins list is not valid or doesn't exist in the database yet.", ephemeral=True)
+        if amb_y:
+            matches_str = ", ".join([f"**{m.title()}**" for m in amb_y])
+            await interaction.response.send_message(f"❌ Shorthand **'{bad_y}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"❌ Skin **'{bad_y}'** in your skins list is not valid or doesn't exist in the database yet.", ephemeral=True)
         return
 
-    valid_t, bad_t = validate_skin_list(their_skins)
+    valid_t, bad_t, amb_t = validate_skin_list(their_skins)
     if not valid_t:
-        await interaction.response.send_message(f"❌ Skin **'{bad_t}'** in their skins list is not valid or doesn't exist in the database yet.", ephemeral=True)
+        if amb_t:
+            matches_str = ", ".join([f"**{m.title()}**" for m in amb_t])
+            await interaction.response.send_message(f"❌ Shorthand **'{bad_t}'** matches multiple items. Did you mean: {matches_str}?", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"❌ Skin **'{bad_t}'** in their skins list is not valid or doesn't exist in the database yet.", ephemeral=True)
         return
 
     pub_channel_id, priv_channel_id = setting
