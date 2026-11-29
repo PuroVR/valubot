@@ -19,7 +19,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.3.6"
+BOT_VERSION = "v2.3.7"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -897,6 +897,7 @@ async def help_cmd(interaction: discord.Interaction):
             name="🛡️ Moderator Commands",
             value=(
                 "`/setvalue` — Set official Set Value, Demand (e.g. 8/8), and Category for a skin.\n"
+                "`/removevalue [skin]` — Permanently delete a skin from database, search, and live list.\n"
                 "`/setvoterole [role]` — Set the required role needed to participate in community votes.\n"
                 "`/pollchannelset [channel]` — Set designated channel for prediction & comparison polls.\n"
                 "`/tradeimpactroleadd [role] [percentage]` — Configure role-based voting impact weights.\n"
@@ -938,6 +939,11 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         timestamp=datetime.datetime.now()
     )
     embed.add_field(
+        name="V2.3.7",
+        value="• Added `/removevalue` command to permanently delete skins from the database, search features, and live lists.",
+        inline=False
+    )
+    embed.add_field(
         name="V2.3.6",
         value="• Added **'Both Values are Fine'** as a neutral voting option in `/comparevotecreate` polls.",
         inline=False
@@ -950,16 +956,6 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed.add_field(
         name="V2.3.4",
         value="• Integrated role-based vote modifiers (`/tradeimpactroleadd`) directly into `/votecreate` predictions.",
-        inline=False
-    )
-    embed.add_field(
-        name="V2.3.3",
-        value="• Added `/pollchannelset` for designated poll channels.\n• Updated `/votecreate` so leaving rise/fall optional dynamically sets buttons to Rise/Same/Fall.",
-        inline=False
-    )
-    embed.add_field(
-        name="V2.3.2",
-        value="• Added Blacklisting (`/blacklist` & `/blacklistroleset`).",
         inline=False
     )
     embed.set_footer(text=f"ValU Bot • Last Updated {LAST_UPDATE_DATE}")
@@ -1399,6 +1395,25 @@ async def setvalue(interaction: discord.Interaction, skin: str, value: float, de
     conn.commit()
     await update_valuelist_board(interaction.guild)
     await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}** (Demand: `{demand}`) under category **{category}**.", ephemeral=True)
+
+@bot.tree.command(name="removevalue", description="Moderator: Permanently remove a skin from database, search, and live list (Exact name required)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def removevalue(interaction: discord.Interaction, skin: str):
+    skin_key = skin.lower().strip()
+    c.execute("SELECT name FROM skins WHERE name = ?", (skin_key,))
+    if not c.fetchone():
+        await interaction.response.send_message(f"❌ Exact skin name **'{skin}'** not found in the database. (Aliases are not accepted for this command).", ephemeral=True)
+        return
+    
+    # Delete from database tables
+    c.execute("DELETE FROM skins WHERE name = ?", (skin_key,))
+    c.execute("DELETE FROM history WHERE name = ?", (skin_key,))
+    c.execute("DELETE FROM skin_aliases WHERE skin_name = ?", (skin_key,))
+    c.execute("DELETE FROM votes WHERE skin_name = ?", (skin_key,))
+    conn.commit()
+
+    await update_valuelist_board(interaction.guild)
+    await interaction.response.send_message(f"✅ Successfully deleted **{skin_key.title()}** from memory, search, and the live value list.", ephemeral=True)
 
 @bot.tree.command(name="clearvotevalue", description="Moderator: Reset a skin's voted value back to its Set Value and clear votes")
 @app_commands.checks.has_permissions(manage_messages=True)
