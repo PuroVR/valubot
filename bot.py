@@ -18,7 +18,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.2"
+BOT_VERSION = "v2.21"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -343,7 +343,59 @@ class TradeTicketView(discord.ui.View):
         await asyncio.sleep(5)
         await interaction.channel.delete()
 
-# --- BOT INFO & SETTINGS COMMANDS ---
+# --- HELP & INFO COMMANDS ---
+@bot.tree.command(name="help", description="View all ValU bot commands and how to use them")
+async def help_cmd(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title=f"🦖 ValU Bot Help Menu ({BOT_VERSION})",
+        description="Here is a breakdown of all available commands:",
+        color=discord.Color.blurple()
+    )
+    embed.add_field(
+        name="📊 Values & Polls",
+        value=(
+            "`/value [skin]` — View a skin's Set Value, Voted Value, Demand, and price history graph.\n"
+            "`/wfl [my] [their]` — Post a community Accept / Fair / Decline trade poll.\n"
+            "`/tradesubmit` — Submit a completed trade screenshot for community value voting.\n"
+            "`/info` — View bot version, update date, and total tracked skins."
+        ),
+        inline=False
+    )
+    embed.add_field(
+        name="🤝 Private Trade Rooms",
+        value=(
+            "`/trade [user]` — Open a private negotiation ticket channel with another player.\n"
+            "`/addoffer [skin]` — Add a skin to your side of the live calculator inside a trade channel.\n"
+            "`/removeoffer [skin]` — Remove a skin from your side of the live calculator.\n"
+            "`/tradesettings [allow]` — Enable or disable incoming trade requests.\n"
+            "`/tradeblock [user]` — Block a specific player from opening trade rooms with you."
+        ),
+        inline=False
+    )
+    embed.add_field(
+        name="📋 Looking For (L/F) Board",
+        value=(
+            "`/lfcreate [have] [looking] [duration_minutes]` — Post a timed listing to the L/F board.\n"
+            "`/lfsearch` — Search active L/F listings by item or ID.\n"
+            "`/lfremove [listing_id]` — Remove one of your active L/F listings."
+        ),
+        inline=False
+    )
+    if interaction.user.guild_permissions.manage_messages:
+        embed.add_field(
+            name="🛡️ Moderator Commands",
+            value=(
+                "`/setvalue` — Set official Set Value, Demand, and Category for a skin.\n"
+                "`/aliasadd` — Add a shorthand nickname/abbreviation for a skin.\n"
+                "`/valuelistchannelset` — Set the live-updating value list board channel.\n"
+                "`/wflchannelset` / `/lfchannelset` — Set designated poll and L/F board channels.\n"
+                "`/tsubchannelsetpub` / `/tsubchannelsetpriv` — Set trade submission voting & review channels.\n"
+                "`/tradeimpactroleadd` / `/tradeimpactroleview` — Configure role vote weights."
+            ),
+            inline=False
+        )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
 @bot.tree.command(name="info", description="View ValU bot version, last update date, and total tracked skins")
 async def info(interaction: discord.Interaction):
     c.execute("SELECT COUNT(*) FROM skins")
@@ -358,6 +410,7 @@ async def info(interaction: discord.Interaction):
     embed.add_field(name="📦 Total Items Tracked", value=f"**{total_skins}** skins", inline=True)
     await interaction.response.send_message(embed=embed)
 
+# --- SETTINGS COMMANDS ---
 @bot.tree.command(name="wflchannelset", description="Set designated channel for A/D trade requests")
 @app_commands.checks.has_permissions(manage_messages=True)
 async def wflchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
@@ -380,6 +433,48 @@ async def valuelistchannelset(interaction: discord.Interaction, channel: discord
     conn.commit()
     await interaction.response.send_message(f"✅ Value list board channel set to {channel.mention}. Posting live list...", ephemeral=True)
     await update_valuelist_board(interaction.guild)
+
+@bot.tree.command(name="tsubchannelsetpub", description="Set public channel for community trade voting posts")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
+    c.execute("SELECT priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    priv = row[0] if row else None
+    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, channel.id, priv))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Public trade voting channel set to {channel.mention}.", ephemeral=True)
+
+@bot.tree.command(name="tsubchannelsetpriv", description="Set private moderator channel for trade post reviews")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def tsubchannelsetpriv(interaction: discord.Interaction, channel: discord.TextChannel):
+    c.execute("SELECT pub_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    pub = row[0] if row else None
+    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, pub, channel.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Private moderator review channel set to {channel.mention}.", ephemeral=True)
+
+@bot.tree.command(name="tradeimpactroleadd", description="Set the vote impact percentage for a specific role")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def tradeimpactroleadd(interaction: discord.Interaction, role: discord.Role, percentage: float):
+    c.execute("REPLACE INTO role_impacts (guild_id, role_id, impact_value) VALUES (?, ?, ?)", (interaction.guild.id, role.id, percentage))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Role **{role.name}** vote impact set to **{percentage}**.", ephemeral=True)
+
+@bot.tree.command(name="tradeimpactroleview", description="View all roles and their voting impact values")
+async def tradeimpactroleview(interaction: discord.Interaction):
+    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (interaction.guild.id,))
+    rows = c.fetchall()
+    if not rows:
+        await interaction.response.send_message("❌ No special role impacts have been configured yet (`/tradeimpactroleadd`).", ephemeral=True)
+        return
+
+    embed = discord.Embed(title="🛡️ Trade Vote Impact Roles", color=discord.Color.blurple())
+    for role_id, impact in rows:
+        role = interaction.guild.get_role(role_id)
+        role_name = role.mention if role else f"Deleted Role (ID: {role_id})"
+        embed.add_field(name=role_name, value=f"Impact: **+{impact}**", inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="tradesettings", description="Toggle whether you allow incoming private trade requests")
 async def tradesettings(interaction: discord.Interaction, allow: bool):
@@ -747,7 +842,7 @@ class EphemeralLFView(discord.ui.View):
         self.next_button.disabled = self.page >= max_pages - 1
 
     def build_embed(self):
-        embed = discord.Embed(title=f"🔍 L/F Search Results", color=discord.Color.teal())
+        embed = discord.Embed(title="🔍 L/F Search Results", color=discord.Color.teal())
         if not self.listings:
             embed.description = "No listings found matching your search criteria."
             return embed
@@ -796,7 +891,7 @@ class LFBoardView(discord.ui.View):
         self.next_button.disabled = self.page >= max_pages - 1
 
     def build_embed(self, guild_name):
-        embed = discord.Embed(title=f"📋 Active Server Looking For (L/F) Board", color=discord.Color.teal())
+        embed = discord.Embed(title="📋 Active Server Looking For (L/F) Board", color=discord.Color.teal())
         if not self.listings:
             embed.description = "No active trade listings right now! Use `/lfcreate` to post one."
             return embed
