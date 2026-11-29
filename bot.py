@@ -937,26 +937,6 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         value="• Fixed poll voting impact bug so configured `/tradeimpactroleadd` values (e.g., `0.1`) are respected even for moderators/admins.",
         inline=False
     )
-    embed.add_field(
-        name="V2.3.4",
-        value="• Integrated role-based vote modifiers (`/tradeimpactroleadd`) directly into `/votecreate` predictions.",
-        inline=False
-    )
-    embed.add_field(
-        name="V2.3.3",
-        value="• Added `/pollchannelset` for designated poll channels.\n• Updated `/votecreate` so leaving rise/fall optional dynamically sets buttons to Rise/Same/Fall.",
-        inline=False
-    )
-    embed.add_field(
-        name="V2.3.2",
-        value="• Added Blacklisting (`/blacklist` & `/blacklistroleset`).",
-        inline=False
-    )
-    embed.add_field(
-        name="V2.3.1",
-        value="• Added `/postupdatelog` for posting version release notes.",
-        inline=False
-    )
     embed.set_footer(text=f"ValU Bot • Last Updated {LAST_UPDATE_DATE}")
 
     try:
