@@ -16,7 +16,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID"))
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v1.91"
+BOT_VERSION = "v1.92"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -42,7 +42,6 @@ c.execute('''CREATE TABLE IF NOT EXISTS lf_settings
 c.execute('''CREATE TABLE IF NOT EXISTS lf_listings 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT)''')
 
-# Safe migration check for expires_at column if database already existed
 try:
     c.execute("ALTER TABLE lf_listings ADD COLUMN expires_at TEXT")
     conn.commit()
@@ -456,6 +455,56 @@ class PrivateModReviewView(discord.ui.View):
         await interaction.message.delete()
         await interaction.response.send_message("🗑️ Submission deleted and votes reverted.", ephemeral=True)
 
+# --- EPHEMERAL PAGINATED BOARD VIEW FOR SEARCH/USER INTERACTION ---
+class EphemeralLFView(discord.ui.View):
+    def __init__(self, listings, guild_name):
+        super().__init__(timeout=180)
+        self.listings = listings
+        self.guild_name = guild_name
+        self.page = 0
+        self.per_page = 5
+        self.update_buttons()
+
+    def update_buttons(self):
+        max_pages = max(1, (len(self.listings) + self.per_page - 1) // self.per_page)
+        self.prev_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= max_pages - 1
+
+    def build_embed(self):
+        embed = discord.Embed(title=f"🔍 L/F Search Results", color=discord.Color.teal())
+        if not self.listings:
+            embed.description = "No listings found matching your search criteria."
+            return embed
+
+        max_pages = (len(self.listings) + self.per_page - 1) // self.per_page
+        self.page = max(0, min(self.page, max_pages - 1))
+
+        start = self.page * self.per_page
+        end = start + self.per_page
+        current_chunk = self.listings[start:end]
+
+        for item_id, user_id, username, have, looking, extra in current_chunk:
+            field_name = f"🆔 #{item_id} | Posted by {username}"
+            field_val = f"🟢 **Have:** {have}\n🎯 **Looking For:** {looking}"
+            if extra and extra != "None":
+                field_val += f"\n📝 **Note:** {extra}"
+            embed.add_field(name=field_name, value=field_val, inline=False)
+
+        embed.set_footer(text=f"Page {self.page + 1} of {max_pages} • Total Matches: {len(self.listings)}")
+        return embed
+
+    @discord.ui.button(label="◀️ Previous", style=discord.ButtonStyle.blurple, custom_id="e_lf_prev")
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page -= 1
+        self.update_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="e_lf_next")
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page += 1
+        self.update_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
 class LFBoardView(discord.ui.View):
     def __init__(self, listings, guild_id):
         super().__init__(timeout=None)
@@ -471,7 +520,7 @@ class LFBoardView(discord.ui.View):
         self.next_button.disabled = self.page >= max_pages - 1
 
     def build_embed(self, guild_name):
-        embed = discord.Embed(title="📋 Active Server Looking For (L/F) Board", color=discord.Color.teal())
+        embed = discord.Embed(title=f"📋 Active Server Looking For (L/F) Board", color=discord.Color.teal())
         if not self.listings:
             embed.description = "No active trade listings right now! Use `/lfcreate` to post one."
             return embed
@@ -497,13 +546,14 @@ class LFBoardView(discord.ui.View):
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.page -= 1
         self.update_buttons()
-        await interaction.response.edit_message(embed=self.build_embed(interaction.guild.name), view=self)
+        # Ephemeral interaction response so clicking page turns doesn't chaos the public channel message
+        await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
 
     @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="lf_next")
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.page += 1
         self.update_buttons()
-        await interaction.response.edit_message(embed=self.build_embed(interaction.guild.name), view=self)
+        await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
 
 # --- W/F/L (A/D) POLL COMMAND ---
 @bot.tree.command(name="wfl", description="Post an Accept / Decline trade poll")
@@ -580,7 +630,7 @@ async def wfl(interaction: discord.Interaction, my: str, their: str):
     else:
         await interaction.response.send_message(embed=embed, view=view)
 
-# --- LOOKING FOR COMMANDS HELPER & COMMANDS ---
+# --- LOOKING FOR COMMANDS ---
 async def process_lf_removal(interaction: discord.Interaction, listing_id: int):
     c.execute("SELECT user_id FROM lf_listings WHERE id = ? AND guild_id = ?", (listing_id, interaction.guild.id))
     row = c.fetchone()
@@ -598,8 +648,8 @@ async def process_lf_removal(interaction: discord.Interaction, listing_id: int):
     await interaction.response.send_message(f"✅ Listing #{listing_id} has been removed.", ephemeral=True)
     await update_lf_board(interaction.guild)
 
-@bot.tree.command(name="lfcreate", description="Add your trade listing to the Looking For board with an expiration time")
-async def lfcreate(interaction: discord.Interaction, have: str, looking: str, duration_minutes: int = 60, extra_info: str = "None"):
+@bot.tree.command(name="lfcreate", description="Add your trade listing to the Looking For board with a required timer")
+async def lfcreate(interaction: discord.Interaction, have: str, looking: str, duration_minutes: int, extra_info: str = "None"):
     c.execute("SELECT lf_channel_id FROM lf_settings WHERE guild_id = ?", (interaction.guild.id,))
     if not c.fetchone():
         await interaction.response.send_message("❌ Moderators haven't set up the Looking For channel yet (`/lfchannelset`).", ephemeral=True)
@@ -613,6 +663,27 @@ async def lfcreate(interaction: discord.Interaction, have: str, looking: str, du
 
     await interaction.response.send_message(f"✅ Your listing has been added to the L/F board (expires in {duration_minutes} mins)!", ephemeral=True)
     await update_lf_board(interaction.guild)
+
+@bot.tree.command(name="lfsearch", description="Search active Looking For listings privately")
+async def lfsearch(interaction: discord.Interaction, have: str = None, looking: str = None, id: int = None):
+    query = "SELECT id, user_id, username, have_text, looking_text, extra_text FROM lf_listings WHERE guild_id = ?"
+    params = [interaction.guild.id]
+
+    if id is not None:
+        query += " AND id = ?"
+        params.append(id)
+    if have:
+        query += " AND have_text LIKE ?"
+        params.append(f"%{have}%")
+    if looking:
+        query += " AND looking_text LIKE ?"
+        params.append(f"%{looking}%")
+
+    c.execute(query, params)
+    listings = c.fetchall()
+
+    view = EphemeralLFView(listings, interaction.guild.name)
+    await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
 @bot.tree.command(name="lfremove", description="Remove one of your active trade listings using its ID number")
 async def lfremove(interaction: discord.Interaction, listing_id: int):
