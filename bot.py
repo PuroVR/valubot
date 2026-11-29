@@ -15,7 +15,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = int(os.getenv("GUILD_ID"))
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v1.3"
+BOT_VERSION = "v1.4"
 LAST_UPDATE_DATE = "2026-11-28"
 
 intents = discord.Intents.default()
@@ -33,6 +33,8 @@ c.execute('''CREATE TABLE IF NOT EXISTS history
              (name TEXT, set_val REAL, voted_val REAL, date TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS settings 
              (guild_id INTEGER PRIMARY KEY, sub_channel_id INTEGER)''')
+c.execute('''CREATE TABLE IF NOT EXISTS wfl_settings 
+             (guild_id INTEGER PRIMARY KEY, wfl_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS skin_aliases 
              (alias TEXT PRIMARY KEY, skin_name TEXT)''')
 conn.commit()
@@ -97,6 +99,14 @@ async def subchannelset(interaction: discord.Interaction, channel: discord.TextC
     conn.commit()
     await interaction.response.send_message(f"✅ Trade submissions will now be sent to {channel.mention}.", ephemeral=True)
 
+# 2b. Set W/F/L Channel
+@bot.tree.command(name="wflchannelset", description="Set the designated channel for W/F/L trade requests")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def wflchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
+    c.execute("REPLACE INTO wfl_settings (guild_id, wfl_channel_id) VALUES (?, ?)", (interaction.guild.id, channel.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ W/F/L trade polls will now be sent to {channel.mention}.", ephemeral=True)
+
 # 3. Moderator Set Value
 @bot.tree.command(name="setvalue", description="Moderator: Set the official Set Value of a skin")
 @app_commands.checks.has_permissions(manage_messages=True)
@@ -106,7 +116,7 @@ async def setvalue(interaction: discord.Interaction, skin: str, value: float, de
     
     c.execute("SELECT voted_val FROM skins WHERE name = ?", (skin_key,))
     row = c.fetchone()
-    voted_val = row[0] if row else value  # Initialize voted_val to match set_val if new
+    voted_val = row[0] if row else value
 
     c.execute("REPLACE INTO skins (name, set_val, voted_val, demand) VALUES (?, ?, ?, ?)", (skin_key, value, voted_val, demand))
     c.execute("INSERT INTO history (name, set_val, voted_val, date) VALUES (?, ?, ?, ?)", (skin_key, value, voted_val, today))
@@ -208,6 +218,63 @@ class TradeReviewView(discord.ui.View):
         await interaction.message.edit(content=f"❌ **Rejected by {interaction.user.mention}**.", view=self)
         await interaction.response.send_message("Trade marked as invalid.", ephemeral=True)
 
+# 6b. W/F/L Interactive Buttons View
+class WFLView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.wins = set()
+        self.fairs = set()
+        self.loses = set()
+
+    async def update_button_labels(self, interaction: discord.Interaction):
+        for child in self.children:
+            if child.custom_id == "win":
+                child.label = f"🟢 Win ({len(self.wins)})"
+            elif child.custom_id == "fair":
+                child.label = f"🟡 Fair ({len(self.fairs)})"
+            elif child.custom_id == "lose":
+                child.label = f"🔴 Lose ({len(self.loses)})"
+        await interaction.message.edit(view=self)
+
+    @discord.ui.button(label="🟢 Win (0)", style=discord.ButtonStyle.secondary, custom_id="win")
+    async def win_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        user_id = interaction.user.id
+        self.fairs.discard(user_id)
+        self.loses.discard(user_id)
+        if user_id in self.wins:
+            self.wins.remove(user_id)
+            await interaction.response.send_message("Removed your **Win** vote.", ephemeral=True)
+        else:
+            self.wins.add(user_id)
+            await interaction.response.send_message("Voted **Win**!", ephemeral=True)
+        await self.update_button_labels(interaction)
+
+    @discord.ui.button(label="🟡 Fair (0)", style=discord.ButtonStyle.secondary, custom_id="fair")
+    async def fair_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        user_id = interaction.user.id
+        self.wins.discard(user_id)
+        self.loses.discard(user_id)
+        if user_id in self.fairs:
+            self.fairs.remove(user_id)
+            await interaction.response.send_message("Removed your **Fair** vote.", ephemeral=True)
+        else:
+            self.fairs.add(user_id)
+            await interaction.response.send_message("Voted **Fair**!", ephemeral=True)
+        await self.update_button_labels(interaction)
+
+    @discord.ui.button(label="🔴 Lose (0)", style=discord.ButtonStyle.secondary, custom_id="lose")
+    async def lose_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
+        user_id = interaction.user.id
+        self.wins.discard(user_id)
+        self.fairs.discard(user_id)
+        if user_id in self.loses:
+            self.loses.remove(user_id)
+            await interaction.response.send_message("Removed your **Lose** vote.", ephemeral=True)
+        else:
+            self.loses.add(user_id)
+            await interaction.response.send_message("Voted **Lose**!", ephemeral=True)
+        await self.update_button_labels(interaction)
+
 # 7. User Trade Submission Command
 @bot.tree.command(name="submit", description="Submit trade screenshot proof to update a skin's Voted Value")
 async def submit(interaction: discord.Interaction, skin: str, trade_value: float, proof: discord.Attachment):
@@ -237,5 +304,27 @@ async def submit(interaction: discord.Interaction, skin: str, trade_value: float
     view = TradeReviewView(skin_key, trade_value, interaction.user)
     await mod_channel.send(embed=embed, view=view)
     await interaction.response.send_message("✅ Your trade proof has been sent to the moderators for review!", ephemeral=True)
+
+# 8. W/F/L Command
+@bot.tree.command(name="wfl", description="Post a Win / Fair / Lose trade poll")
+async def wfl(interaction: discord.Interaction, my: str, their: str):
+    c.execute("SELECT wfl_channel_id FROM wfl_settings WHERE guild_id = ?", (interaction.guild.id,))
+    setting = c.fetchone()
+    
+    # Decide target channel (defaults to current channel if not configured)
+    target_channel = bot.get_channel(setting[0]) if setting else interaction.channel
+
+    embed = discord.Embed(title="⚖️ Trade W / F / L Check", color=discord.Color.gold())
+    embed.add_field(name="🟢 My Offer", value=my, inline=False)
+    embed.add_field(name="e.g. Their Offer", value=their, inline=False)
+    embed.set_footer(text=f"Requested by {interaction.user.display_name}", icon_url=interaction.user.display_avatar.url)
+
+    view = WFLView()
+    
+    if target_channel != interaction.channel:
+        await target_channel.send(embed=embed, view=view)
+        await interaction.response.send_message(f"✅ Your W/F/L poll has been posted to {target_channel.mention}!", ephemeral=True)
+    else:
+        await interaction.response.send_message(embed=embed, view=view)
 
 bot.run(DISCORD_TOKEN)
