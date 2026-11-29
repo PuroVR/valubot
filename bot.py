@@ -18,7 +18,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.21"
+BOT_VERSION = "v2.23"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -77,30 +77,50 @@ c.execute('''CREATE TABLE IF NOT EXISTS skin_aliases
 conn.commit()
 
 # --- HELPER FUNCTIONS ---
-DEMAND_SCORES = {
-    "very low": 1,
-    "low": 2,
-    "medium": 3,
-    "mid": 3,
-    "high": 4,
-    "very high": 5
-}
+def parse_demand_value(demand_str: str) -> float:
+    """Parses demand strings like '8/8', '5/8', or fallback words into an 8-point scale float."""
+    if not demand_str:
+        return 4.0
+    
+    clean_str = demand_str.lower().strip()
+    
+    # Handle fraction formats like "8/8" or "5 / 8"
+    if "/" in clean_str:
+        try:
+            parts = clean_str.split("/")
+            numerator = float(parts[0].strip())
+            denominator = float(parts[1].strip())
+            if denominator > 0:
+                # Normalize to an 8-point scale if denominator is different (e.g. 4/5 -> x/8)
+                return round((numerator / denominator) * 8.0, 1)
+        except ValueError:
+            pass
 
-SCORE_TO_DEMAND = {
-    1: "Very Low",
-    2: "Low",
-    3: "Medium",
-    4: "High",
-    5: "Very High"
-}
+    # Handle legacy word mappings scaled to 8
+    word_map = {
+        "very low": 1.0,
+        "low": 2.5,
+        "medium": 4.0,
+        "mid": 4.0,
+        "high": 6.0,
+        "very high": 8.0
+    }
+    if clean_str in word_map:
+        return word_map[clean_str]
+
+    # Try parsing as a raw float
+    try:
+        return float(clean_str)
+    except ValueError:
+        return 4.0
 
 def calculate_offer_stats(skin_list: list):
     if not skin_list:
-        return 0.0, 0.0, "N/A"
+        return 0.0, 0.0, "0.0/8"
     
     total_set = 0.0
     total_voted = 0.0
-    demand_sum = 0
+    demand_sum = 0.0
     valid_count = 0
 
     for skin_key in skin_list:
@@ -109,16 +129,14 @@ def calculate_offer_stats(skin_list: list):
         if row:
             total_set += row[0]
             total_voted += row[1]
-            d_score = DEMAND_SCORES.get(row[2].lower().strip(), 3)
-            demand_sum += d_score
+            demand_sum += parse_demand_value(row[2])
             valid_count += 1
 
     if valid_count == 0:
-        return 0.0, 0.0, "N/A"
+        return 0.0, 0.0, "0.0/8"
 
-    avg_score = round(demand_sum / valid_count)
-    avg_demand = SCORE_TO_DEMAND.get(avg_score, "Medium")
-    return round(total_set, 1), round(total_voted, 1), avg_demand
+    avg_demand = round(demand_sum / valid_count, 1)
+    return round(total_set, 1), round(total_voted, 1), f"{avg_demand}/8"
 
 def build_trade_offer_embed(guild: discord.Guild, user1_id: int, user2_id: int, user1_offers: list, user2_offers: list):
     u1 = guild.get_member(user1_id)
@@ -385,7 +403,7 @@ async def help_cmd(interaction: discord.Interaction):
         embed.add_field(
             name="🛡️ Moderator Commands",
             value=(
-                "`/setvalue` — Set official Set Value, Demand, and Category for a skin.\n"
+                "`/setvalue` — Set official Set Value, Demand (e.g. 8/8), and Category for a skin.\n"
                 "`/aliasadd` — Add a shorthand nickname/abbreviation for a skin.\n"
                 "`/valuelistchannelset` — Set the live-updating value list board channel.\n"
                 "`/wflchannelset` / `/lfchannelset` — Set designated poll and L/F board channels.\n"
@@ -623,9 +641,9 @@ async def removeoffer(interaction: discord.Interaction, skin: str):
     await interaction.response.send_message(f"✅ Removed **{skin_key.title()}** from your offer.", ephemeral=True)
 
 # --- ECONOMY / SKIN COMMANDS ---
-@bot.tree.command(name="setvalue", description="Moderator: Set official Set Value of a skin with an optional category")
+@bot.tree.command(name="setvalue", description="Moderator: Set official Set Value of a skin with demand (e.g. 8/8) and category")
 @app_commands.checks.has_permissions(manage_messages=True)
-async def setvalue(interaction: discord.Interaction, skin: str, value: float, demand: str = "Medium", category: str = "Uncategorized"):
+async def setvalue(interaction: discord.Interaction, skin: str, value: float, demand: str = "8/8", category: str = "Uncategorized"):
     skin_key = resolve_skin(skin)
     today = datetime.date.today().strftime("%Y-%m-%d")
     c.execute("SELECT voted_val FROM skins WHERE name = ?", (skin_key,))
@@ -637,7 +655,7 @@ async def setvalue(interaction: discord.Interaction, skin: str, value: float, de
     conn.commit()
     
     await update_valuelist_board(interaction.guild)
-    await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}** under category **{category}**.", ephemeral=True)
+    await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}** (Demand: `{demand}`) under category **{category}**.", ephemeral=True)
 
 @bot.tree.command(name="aliasadd", description="Moderator: Add abbreviation or keyword for a skin")
 @app_commands.checks.has_permissions(manage_messages=True)
