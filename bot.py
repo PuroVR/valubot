@@ -19,7 +19,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v2.3.5"
+BOT_VERSION = "v2.3.6"
 LAST_UPDATE_DATE = "2026-11-29"
 
 intents = discord.Intents.default()
@@ -447,7 +447,8 @@ class CompareSelect(discord.ui.Select):
         self.parent_view = parent_view
         options = [
             discord.SelectOption(label=skin1.title(), value=skin1, description=f"Vote {skin1.title()} is worth more"),
-            discord.SelectOption(label=skin2.title(), value=skin2, description=f"Vote {skin2.title()} is worth more")
+            discord.SelectOption(label=skin2.title(), value=skin2, description=f"Vote {skin2.title()} is worth more"),
+            discord.SelectOption(label="Both Values are Fine", value="both_fine", description="Neither is worth more (Neutral vote)")
         ]
         super().__init__(placeholder="Select which skin is worth more...", min_values=1, max_values=1, options=options, custom_id="compare_select")
 
@@ -465,14 +466,18 @@ class CompareSelect(discord.ui.Select):
             await interaction.response.send_message("❌ You have already voted on this comparison!", ephemeral=True)
             return
         
-        chosen_skin = self.values[0]
-        other_skin = self.skin2 if chosen_skin == self.skin1 else self.skin1
-        
+        chosen_val = self.values[0]
         self.parent_view.voted_users.add(interaction.user.id)
-        update_skin_value_delta(chosen_skin, 0.3)
-        update_skin_value_delta(other_skin, -0.3)
-        await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message(f"✅ Vote recorded! **{chosen_skin.title()}** value increased and **{other_skin.title()}** value decreased.", ephemeral=True)
+
+        if chosen_val == "both_fine":
+            await interaction.response.send_message("✅ Vote recorded as Neutral! Both skin values remain unchanged.", ephemeral=True)
+        else:
+            chosen_skin = chosen_val
+            other_skin = self.skin2 if chosen_skin == self.skin1 else self.skin1
+            update_skin_value_delta(chosen_skin, 0.3)
+            update_skin_value_delta(other_skin, -0.3)
+            await update_valuelist_board(interaction.guild)
+            await interaction.response.send_message(f"✅ Vote recorded! **{chosen_skin.title()}** value increased and **{other_skin.title()}** value decreased.", ephemeral=True)
 
 class CompareSkinVoteView(discord.ui.View):
     def __init__(self, skin1: str, skin2: str, ends_at: datetime.datetime):
@@ -933,8 +938,28 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         timestamp=datetime.datetime.now()
     )
     embed.add_field(
+        name="V2.3.6",
+        value="• Added **'Both Values are Fine'** as a neutral voting option in `/comparevotecreate` polls.",
+        inline=False
+    )
+    embed.add_field(
         name="V2.3.5",
         value="• Fixed poll voting impact bug so configured `/tradeimpactroleadd` values (e.g., `0.1`) are respected even for moderators/admins.",
+        inline=False
+    )
+    embed.add_field(
+        name="V2.3.4",
+        value="• Integrated role-based vote modifiers (`/tradeimpactroleadd`) directly into `/votecreate` predictions.",
+        inline=False
+    )
+    embed.add_field(
+        name="V2.3.3",
+        value="• Added `/pollchannelset` for designated poll channels.\n• Updated `/votecreate` so leaving rise/fall optional dynamically sets buttons to Rise/Same/Fall.",
+        inline=False
+    )
+    embed.add_field(
+        name="V2.3.2",
+        value="• Added Blacklisting (`/blacklist` & `/blacklistroleset`).",
         inline=False
     )
     embed.set_footer(text=f"ValU Bot • Last Updated {LAST_UPDATE_DATE}")
@@ -1058,7 +1083,7 @@ async def comparevotecreate(interaction: discord.Interaction, skin1: str, skin2:
 
     embed = discord.Embed(
         title="⚖️ Head-to-Head Skin Comparison",
-        description=f"Which skin is worth more?\n\n⏳ **Expires:** {timestamp_str} (48 hours)",
+        description=f"Which skin is worth more? (Or select 'Both Values are Fine')\n\n⏳ **Expires:** {timestamp_str} (48 hours)",
         color=discord.Color.blurple()
     )
     embed.add_field(
