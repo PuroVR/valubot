@@ -13,12 +13,15 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+# Import master values catalog
+from values import MASTER_VALUES
+
 # Load variables from the .env file
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 123456789012345678
+BOT_OWNER_ID = 1485768250963787911
 
 # --- VERSION TRACKING ---
 BOT_VERSION = "P3.5-S"
@@ -347,8 +350,8 @@ def parse_skin_message(content: str, embeds: list) -> tuple[str | None, float | 
         else:
             return None, None, None, None, 0
 
-    if found_count == 4 and skin_name and val is not None and demand and tier:
-        return skin_name, val, demand, tier, 4
+    if found_count >= 4 and skin_name and val is not None:
+        return skin_name, val, demand or "8/8", tier or "Uncategorized", 4
     elif found_count > 0:
         return skin_name, val, demand, tier, found_count
     return None, None, None, None, 0
@@ -477,7 +480,7 @@ async def update_valuelist_board(guild: discord.Guild):
     skins = c.fetchall()
     embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
     if not skins:
-        embed.description = "No verified skins tracked yet! Add valid messages to your reference channel and run `/vupdate`."
+        embed.description = "No skins tracked yet! Set up your reference channel and run `/vupdate`."
     else:
         categories = {}
         for name, set_val, voted_val, demand, cat in skins:
@@ -532,6 +535,7 @@ async def periodic_lf_board_update():
         if is_guild_licensed(guild_obj.id):
             await update_lf_board(guild_obj)
 
+# --- COMMAND DEPLOYMENT & AUDIT LOGGING ---
 EXPECTED_COMMANDS = [
     "generatekey", "revokekey", "key", "accessrole", "link",
     "help", "info", "postupdatelog", "say",
@@ -552,6 +556,21 @@ async def on_ready():
     print(f"Starting ValU Bot ({BOT_VERSION}) Command Audit...")
     print("==========================================")
 
+    # --- SYNC MASTER VALUES FROM values.py IF DESIRED ---
+    for skin_name, data in MASTER_VALUES.items():
+        for guild in bot.guilds:
+            eff_id = get_effective_guild_id(guild.id, "ValueList")
+            c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+            row = c.fetchone()
+            if not row:
+                c.execute(
+                    "INSERT INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
+                    (eff_id, skin_name, data["value"], data["value"], data["demand"], data["category"])
+                )
+            for alias in data.get("aliases", []):
+                c.execute("REPLACE INTO skin_aliases (guild_id, alias, skin_name) VALUES (?, ?, ?)", (eff_id, alias, skin_name))
+    conn.commit()
+
     registered_cmds = {cmd.name: cmd for cmd in bot.tree.get_commands()}
     missing_count = 0
 
@@ -570,6 +589,7 @@ async def on_ready():
         try:
             bot.tree.clear_commands(guild=guild)
             await bot.tree.sync(guild=guild)
+            print(f"[CLEANUP] Cleared duplicate guild commands in {guild.name} ({guild.id}).")
         except Exception as e:
             print(f"[CLEANUP ERROR] {guild.name} ({guild.id}) -> {e}")
 
@@ -588,6 +608,7 @@ async def on_ready():
     print(f"Logged in as {bot.user} | Ready across {len(bot.guilds)} server(s)!")
     print("==========================================\n")
 
+# --- BOT OWNER LICENSING COMMANDS ---
 @bot.tree.command(name="generatekey", description="Bot Owner Only: Generate a 20-minute temporary key to license a server")
 async def generatekey(interaction: discord.Interaction):
     if interaction.user.id != BOT_OWNER_ID:
@@ -645,6 +666,7 @@ async def key_cmd(interaction: discord.Interaction, key: str):
     conn.commit()
     await interaction.response.send_message("🎉 **Success!** This server has been unlocked.", ephemeral=True)
 
+# --- ACCESS ROLE CONTROL (/accessrole) ---
 @bot.tree.command(name="accessrole", description="Server Owner Only: Manage role access to bot administrative commands")
 @app_commands.choices(
     action=[
@@ -701,6 +723,7 @@ async def accessrole(interaction: discord.Interaction, action: str, role: discor
         conn.commit()
         await interaction.response.send_message(f"🗑️ Revoked `{permission}` permission from {role.mention}.", ephemeral=True)
 
+# --- CROSS-SERVER LINKING ---
 class LinkFeatureSelect(discord.ui.Select):
     def __init__(self):
         options = [
@@ -757,6 +780,7 @@ async def link_cmd(interaction: discord.Interaction, token: str = None):
     conn.commit()
     await interaction.response.send_message(f"✅ Successfully linked **{feature_type}** with source server ID `{source_guild_id}`!", ephemeral=True)
 
+# --- VOTE VIEWS & HELPERS ---
 class SingleSkinVoteView(discord.ui.View):
     def __init__(self, skin_name: str, direction: str, ends_at: datetime.datetime):
         super().__init__(timeout=None)
@@ -764,11 +788,6 @@ class SingleSkinVoteView(discord.ui.View):
         self.direction = direction
         self.ends_at = ends_at
         self.voted_users = set()
-        if not self.direction:
-            self.yes_btn.label = "Rise"
-            self.yes_btn.style = discord.ButtonStyle.green
-            self.no_btn.label = "Fall"
-            self.no_btn.style = discord.ButtonStyle.red
 
     def check_expired(self) -> bool:
         return datetime.datetime.now() > self.ends_at
@@ -776,7 +795,7 @@ class SingleSkinVoteView(discord.ui.View):
     @discord.ui.button(label="Yes", style=discord.ButtonStyle.green, custom_id="vote_yes")
     async def yes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_guild_licensed(interaction.guild.id):
-            await interaction.response.send_message("❌ Server license expired or revoked.", ephemeral=True)
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
         if self.check_expired():
             await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
@@ -787,7 +806,7 @@ class SingleSkinVoteView(discord.ui.View):
     @discord.ui.button(label="Same", style=discord.ButtonStyle.secondary, custom_id="vote_same")
     async def same_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_guild_licensed(interaction.guild.id):
-            await interaction.response.send_message("❌ Server license expired or revoked.", ephemeral=True)
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
         self.voted_users.add(interaction.user.id)
         await interaction.response.send_message("✅ Vote recorded as Neutral.", ephemeral=True)
@@ -795,16 +814,13 @@ class SingleSkinVoteView(discord.ui.View):
     @discord.ui.button(label="No", style=discord.ButtonStyle.red, custom_id="vote_no")
     async def no_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_guild_licensed(interaction.guild.id):
-            await interaction.response.send_message("❌ Server license expired or revoked.", ephemeral=True)
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
         self.voted_users.add(interaction.user.id)
         await interaction.response.send_message("✅ Vote recorded!", ephemeral=True)
 
 class CompareSelect(discord.ui.Select):
     def __init__(self, skin1: str, skin2: str, parent_view):
-        self.skin1 = skin1
-        self.skin2 = skin2
-        self.parent_view = parent_view
         options = [
             discord.SelectOption(label=skin1.title(), value=skin1),
             discord.SelectOption(label=skin2.title(), value=skin2),
@@ -840,6 +856,7 @@ class EphemeralLFView(discord.ui.View):
     def __init__(self, listings, guild_name):
         super().__init__(timeout=180)
 
+# --- HELP & INFO COMMANDS ---
 @bot.tree.command(name="help", description="View all ValU bot commands and how to use them")
 async def help_cmd(interaction: discord.Interaction):
     if not await check_license_predicate(interaction):
@@ -848,7 +865,7 @@ async def help_cmd(interaction: discord.Interaction):
     embed.add_field(
         name="🛡️ Staff & Admin Commands",
         value=(
-            "`/valuereference` & `/vupdate` — Configure and scan/prune channel-based skin catalogs (`ValueEdits`).\n"
+            "`/valuereference` & `/vupdate` — Configure and scan reference channel catalogs (`ValueEdits`).\n"
             "`/say [message] [channel]` — Send a message through the bot (`Say`).\n"
             "`/link` & channel setup commands — Configure boards and cross-server links (`ChannelSet`)."
         ),
@@ -887,6 +904,7 @@ async def say_cmd(interaction: discord.Interaction, message: str, channel: disco
     except discord.Forbidden:
         await interaction.response.send_message("❌ Bot lacks permission to send messages in that channel.", ephemeral=True)
 
+# --- REMAINING COMMANDS ---
 @bot.tree.command(name="blacklistroleset", description="Set blacklist role")
 async def blacklistroleset(interaction: discord.Interaction, role: discord.Role):
     if not await check_access_predicate(interaction, "Blacklist"): return
@@ -1001,7 +1019,7 @@ async def tradesettings(interaction: discord.Interaction, allow: bool):
 async def tradeblock(interaction: discord.Interaction, user: discord.Member):
     await interaction.response.send_message("✅ User blocked from trading.", ephemeral=True)
 
-@bot.tree.command(name="trade", description="Open a private negotiation ticket channel with another user")
+@bot.tree.command(name="trade", description="Open trade")
 async def trade(interaction: discord.Interaction, user: discord.Member):
     await interaction.response.send_message("✅ Trade channel opened.", ephemeral=True)
 
@@ -1026,7 +1044,7 @@ async def lfremove(interaction: discord.Interaction, listing_id: int):
     await interaction.response.send_message("✅ LF listing removed.", ephemeral=True)
 
 @bot.tree.command(name="tradesubmit", description="Submit trade")
-async def tradesubmit(interaction: discord.Interaction, proof: discord.Attachment, your_skins: str, their_skins: str, their_user: str, your_user: str = "None", time_completed: str = "None", your_dna_offered: int = 0, their_dna_offered: int = 0):
+async def tradesubmit(interaction: discord.Interaction, proof: discord.Attachment, your_skins: str, their_skins: str, their_user:str, your_user: str = "None", time_completed: str = "None", your_dna_offered: int = 0, their_dna_offered: int = 0):
     await interaction.response.send_message("✅ Trade submitted.", ephemeral=True)
 
 bot.run(DISCORD_TOKEN)
