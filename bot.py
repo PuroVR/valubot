@@ -532,6 +532,173 @@ async def periodic_lf_board_update():
         if is_guild_licensed(guild_obj.id):
             await update_lf_board(guild_obj)
 
+# --- VIEWS ---
+class SingleSkinVoteView(discord.ui.View):
+    def __init__(self, skin_name: str, direction: str, ends_at: datetime.datetime):
+        super().__init__(timeout=None)
+        self.skin_name = skin_name
+        self.direction = direction
+        self.ends_at = ends_at
+        self.voted_users = set()
+
+    def check_expired(self) -> bool:
+        return datetime.datetime.now() > self.ends_at
+
+    @discord.ui.button(label="Yes", style=discord.ButtonStyle.green, custom_id="vote_yes")
+    async def yes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_guild_licensed(interaction.guild.id):
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
+            return
+        if self.check_expired():
+            await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
+            return
+        self.voted_users.add(interaction.user.id)
+        await interaction.response.send_message("✅ Vote recorded!", ephemeral=True)
+
+    @discord.ui.button(label="Same", style=discord.ButtonStyle.secondary, custom_id="vote_same")
+    async def same_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_guild_licensed(interaction.guild.id):
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
+            return
+        self.voted_users.add(interaction.user.id)
+        await interaction.response.send_message("✅ Vote recorded as Neutral.", ephemeral=True)
+
+    @discord.ui.button(label="No", style=discord.ButtonStyle.red, custom_id="vote_no")
+    async def no_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_guild_licensed(interaction.guild.id):
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
+            return
+        self.voted_users.add(interaction.user.id)
+        await interaction.response.send_message("✅ Vote recorded!", ephemeral=True)
+
+class CompareSelect(discord.ui.Select):
+    def __init__(self, skin1: str, skin2: str, parent_view):
+        options = [
+            discord.SelectOption(label=skin1.title(), value=skin1),
+            discord.SelectOption(label=skin2.title(), value=skin2),
+            discord.SelectOption(label="Both Values are Fine", value="both_fine")
+        ]
+        super().__init__(placeholder="Select which skin is worth more...", min_values=1, max_values=1, options=options, custom_id="compare_select")
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_message("✅ Comparison vote recorded!", ephemeral=True)
+
+class CompareSkinVoteView(discord.ui.View):
+    def __init__(self, skin1: str, skin2: str, ends_at: datetime.datetime):
+        super().__init__(timeout=None)
+        self.add_item(CompareSelect(skin1, skin2, self))
+
+class TradeTicketView(discord.ui.View):
+    def __init__(self, creator_id: int, target_id: int):
+        super().__init__(timeout=None)
+
+class ADView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+class PublicTradeVotingView(discord.ui.View):
+    def __init__(self, sub_id: int = 0):
+        super().__init__(timeout=None)
+
+class EphemeralLFView(discord.ui.View):
+    def __init__(self, listings, guild_name):
+        super().__init__(timeout=180)
+        self.listings = listings
+        self.guild_name = guild_name
+        self.page = 0
+        self.per_page = 5
+        self.update_buttons()
+
+    def update_buttons(self):
+        max_pages = max(1, (len(self.listings) + self.per_page - 1) // self.per_page)
+        self.prev_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= max_pages - 1
+
+    def build_embed(self):
+        embed = discord.Embed(title="🔍 L/F Search Results", color=discord.Color.teal())
+        if not self.listings:
+            embed.description = "No listings found matching your search criteria."
+            return embed
+        max_pages = (len(self.listings) + self.per_page - 1) // self.per_page
+        self.page = max(0, min(self.page, max_pages - 1))
+        start = self.page * self.per_page
+        end = start + self.per_page
+        for item_id, user_id, username, have, looking, extra in self.listings[start:end]:
+            field_name = f"🆔 #{item_id} | Posted by {username}"
+            field_val = f"🟢 **Have:** {have}\n🎯 **Looking For:** {looking}"
+            if extra and extra != "None":
+                field_val += f"\n📝 **Note:** {extra}"
+            embed.add_field(name=field_name, value=field_val, inline=False)
+        embed.set_footer(text=f"Page {self.page + 1} of {max_pages}")
+        return embed
+
+    @discord.ui.button(label="◀️ Previous", style=discord.ButtonStyle.blurple, custom_id="e_lf_prev")
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page -= 1
+        self.update_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="e_lf_next")
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page += 1
+        self.update_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+class LFBoardView(discord.ui.View):
+    def __init__(self, listings, guild_id):
+        super().__init__(timeout=None)
+        self.listings = listings
+        self.guild_id = guild_id
+        self.page = 0
+        self.per_page = 5
+        self.update_buttons()
+
+    def refresh_listings(self, guild_id: int):
+        eff_id = get_effective_guild_id(guild_id, "LFList")
+        now_str = datetime.datetime.now().isoformat()
+        c.execute("DELETE FROM lf_listings WHERE guild_id = ? AND expires_at IS NOT NULL AND expires_at < ?", (eff_id, now_str))
+        conn.commit()
+        c.execute("SELECT id, user_id, username, have_text, looking_text, extra_text FROM lf_listings WHERE guild_id = ?", (eff_id,))
+        self.listings = c.fetchall()
+
+    def update_buttons(self):
+        max_pages = max(1, (len(self.listings) + self.per_page - 1) // self.per_page)
+        self.prev_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= max_pages - 1
+
+    def build_embed(self, guild_name: str) -> discord.Embed:
+        embed = discord.Embed(title="📋 Active Server Looking For (L/F) Board", color=discord.Color.teal(), timestamp=datetime.datetime.now())
+        if not self.listings:
+            embed.description = "No active trade listings right now! Use `/lfcreate` to post one."
+            embed.set_footer(text="Updates automatically every minute")
+            return embed
+        max_pages = (len(self.listings) + self.per_page - 1) // self.per_page
+        self.page = max(0, min(self.page, max_pages - 1))
+        start = self.page * self.per_page
+        end = start + self.per_page
+        for item_id, user_id, username, have, looking, extra in self.listings[start:end]:
+            field_name = f"🆔 #{item_id} | Posted by {username}"
+            field_val = f"🟢 **Have:** {have}\n🎯 **Looking For:** {looking}"
+            if extra and extra != "None":
+                field_val += f"\n📝 **Note:** {extra}"
+            embed.add_field(name=field_name, value=field_val, inline=False)
+        embed.set_footer(text=f"Page {self.page + 1} of {max_pages} • Total Listings: {len(self.listings)} • Auto-updates every minute")
+        return embed
+
+    @discord.ui.button(label="◀️ Previous", style=discord.ButtonStyle.blurple, custom_id="lf_prev")
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.refresh_listings(interaction.guild.id)
+        self.page -= 1
+        self.update_buttons()
+        await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
+
+    @discord.ui.button(label="▶️ Next", style=discord.ButtonStyle.blurple, custom_id="lf_next")
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.refresh_listings(interaction.guild.id)
+        self.page += 1
+        self.update_buttons()
+        await interaction.response.send_message(embed=self.build_embed(interaction.guild.name), view=self, ephemeral=True)
+
 # --- COMMAND DEPLOYMENT & AUDIT LOGGING ---
 EXPECTED_COMMANDS = [
     "generatekey", "revokekey", "key", "accessrole", "link",
@@ -761,82 +928,6 @@ async def link_cmd(interaction: discord.Interaction, token: str = None):
     c.execute("DELETE FROM link_tokens WHERE token = ?", (clean_token,))
     conn.commit()
     await interaction.response.send_message(f"✅ Successfully linked **{feature_type}** with source server ID `{source_guild_id}`!", ephemeral=True)
-
-# --- VOTE VIEWS & HELPERS ---
-class SingleSkinVoteView(discord.ui.View):
-    def __init__(self, skin_name: str, direction: str, ends_at: datetime.datetime):
-        super().__init__(timeout=None)
-        self.skin_name = skin_name
-        self.direction = direction
-        self.ends_at = ends_at
-        self.voted_users = set()
-
-    def check_expired(self) -> bool:
-        return datetime.datetime.now() > self.ends_at
-
-    @discord.ui.button(label="Yes", style=discord.ButtonStyle.green, custom_id="vote_yes")
-    async def yes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not is_guild_licensed(interaction.guild.id):
-            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
-            return
-        if self.check_expired():
-            await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
-            return
-        self.voted_users.add(interaction.user.id)
-        await interaction.response.send_message("✅ Vote recorded!", ephemeral=True)
-
-    @discord.ui.button(label="Same", style=discord.ButtonStyle.secondary, custom_id="vote_same")
-    async def same_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not is_guild_licensed(interaction.guild.id):
-            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
-            return
-        self.voted_users.add(interaction.user.id)
-        await interaction.response.send_message("✅ Vote recorded as Neutral.", ephemeral=True)
-
-    @discord.ui.button(label="No", style=discord.ButtonStyle.red, custom_id="vote_no")
-    async def no_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not is_guild_licensed(interaction.guild.id):
-            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
-            return
-        self.voted_users.add(interaction.user.id)
-        await interaction.response.send_message("✅ Vote recorded!", ephemeral=True)
-
-class CompareSelect(discord.ui.Select):
-    def __init__(self, skin1: str, skin2: str, parent_view):
-        options = [
-            discord.SelectOption(label=skin1.title(), value=skin1),
-            discord.SelectOption(label=skin2.title(), value=skin2),
-            discord.SelectOption(label="Both Values are Fine", value="both_fine")
-        ]
-        super().__init__(placeholder="Select which skin is worth more...", min_values=1, max_values=1, options=options, custom_id="compare_select")
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_message("✅ Comparison vote recorded!", ephemeral=True)
-
-class CompareSkinVoteView(discord.ui.View):
-    def __init__(self, skin1: str, skin2: str, ends_at: datetime.datetime):
-        super().__init__(timeout=None)
-        self.add_item(CompareSelect(skin1, skin2, self))
-
-class TradeTicketView(discord.ui.View):
-    def __init__(self, creator_id: int, target_id: int):
-        super().__init__(timeout=None)
-
-class ADView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-class PublicTradeVotingView(discord.ui.View):
-    def __init__(self, sub_id: int = 0):
-        super().__init__(timeout=None)
-
-class LFBoardView(discord.ui.View):
-    def __init__(self, listings, guild_id):
-        super().__init__(timeout=None)
-
-class EphemeralLFView(discord.ui.View):
-    def __init__(self, listings, guild_name):
-        super().__init__(timeout=180)
 
 # --- HELP & INFO COMMANDS ---
 @bot.tree.command(name="help", description="View all ValU bot commands and how to use them")
