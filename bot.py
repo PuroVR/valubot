@@ -18,10 +18,10 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 1485768250963787911
+BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "P3.5-S"
+BOT_VERSION = "P3.6-S"
 LAST_UPDATE_DATE = "2026-11-30"
 
 intents = discord.Intents.default()
@@ -959,7 +959,7 @@ async def help_cmd(interaction: discord.Interaction):
         value=(
             "`/votecreate` — Create a single skin rise/fall vote.\n"
             "`/comparevotecreate` — Create a comparison vote between two skins.\n"
-            "`/clearvotevalue` — Reset a skin's community voted value."
+            "`/clearvotevalue` — Reset a skin's community voted value (`ClearVoteValue`)."
         ),
         inline=False
     )
@@ -991,7 +991,11 @@ async def info(interaction: discord.Interaction):
 async def postupdatelog(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await check_access_predicate(interaction, "ChannelSet"):
         return
-    embed = discord.Embed(title=f"🚀 Update {BOT_VERSION}", description="Latest reference-driven improvements loaded.", color=discord.Color.green())
+    embed = discord.Embed(
+        title=f"🚀 Update {BOT_VERSION}",
+        description="• Fixed `/clearvotevalue` to properly reset a skin's voted value back to its set value and log the reset in the value history graph.",
+        color=discord.Color.green()
+    )
     await channel.send(embed=embed)
     await interaction.response.send_message("✅ Update log posted.", ephemeral=True)
 
@@ -1097,9 +1101,38 @@ async def comparevotecreate(interaction: discord.Interaction, skin1: str, skin2:
 async def resend(interaction: discord.Interaction, messageid: str):
     await interaction.response.send_message("✅ Message resent.", ephemeral=True)
 
-@bot.tree.command(name="clearvotevalue", description="Clear voted value")
+@bot.tree.command(name="clearvotevalue", description="Reset a skin's voted value back to its set value")
 async def clearvotevalue(interaction: discord.Interaction, skin: str):
-    await interaction.response.send_message("✅ Voted value cleared.", ephemeral=True)
+    if not await check_access_predicate(interaction, "ClearVoteValue"):
+        return
+
+    eff_id = get_effective_guild_id(interaction.guild.id, "VotedValue")
+    if eff_id == interaction.guild.id:
+        eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+
+    resolved_skin, ambiguous_list = resolve_skin(interaction.guild.id, skin)
+    if ambiguous_list:
+        await interaction.response.send_message(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous_list)}?", ephemeral=True)
+        return
+
+    c.execute("SELECT set_val, voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
+    row = c.fetchone()
+    if not row:
+        await interaction.response.send_message(f"❌ Skin **{skin}** not found.", ephemeral=True)
+        return
+
+    set_val, old_voted = row
+    today = datetime.date.today().strftime("%Y-%m-%d")
+
+    c.execute("UPDATE skins SET voted_val = ? WHERE guild_id = ? AND name = ?", (set_val, eff_id, resolved_skin))
+    c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)", (eff_id, resolved_skin, set_val, set_val, today))
+    conn.commit()
+
+    await update_valuelist_board(interaction.guild)
+    await interaction.response.send_message(
+        f"✅ Reset **{resolved_skin.title()}** voted value from `{old_voted}` back to its set value of `{set_val}`.",
+        ephemeral=True
+    )
 
 @bot.tree.command(name="aliasadd", description="Add skin alias")
 async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
