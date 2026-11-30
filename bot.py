@@ -18,7 +18,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 1485768250963787911
+BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
 BOT_VERSION = "P3.5-S"
@@ -934,21 +934,42 @@ async def link_cmd(interaction: discord.Interaction, token: str = None):
 async def help_cmd(interaction: discord.Interaction):
     if not await check_license_predicate(interaction):
         return
-    embed = discord.Embed(title=f"🦖 ValU Bot Help Menu ({BOT_VERSION})", description="Here is a breakdown of all available commands:", color=discord.Color.blurple())
+    embed = discord.Embed(title=f"🦖 ValU Bot Help Menu ({BOT_VERSION})", description="Here is a complete breakdown of all available commands:", color=discord.Color.blurple())
     embed.add_field(
         name="📊 Values & Market",
         value=(
-            "`/value [skin]` — Check a skin's values and demand.\n"
+            "`/value [skin]` — Check a skin's values, demand, and history graph.\n"
             "`/vupdate` — Scan reference channel to sync values and prune unlisted items (`ValueEdits`).\n"
-            "`/valuereference` — Set the reference channel (`ValueEdits`)."
+            "`/valuereference` — Set the reference channel (`ValueEdits`).\n"
+            "`/aliasadd` — Add a custom alias for a skin."
+        ),
+        inline=False
+    )
+    embed.add_field(
+        name="⚖️ Trading & Offers",
+        value=(
+            "`/trade [user]` — Open a private negotiation ticket channel.\n"
+            "`/addoffer` / `/removeoffer` — Manage items in your trade offer.\n"
+            "`/lfcreate` / `/lfsearch` / `/lfremove` — Manage Looking For listings and boards."
+        ),
+        inline=False
+    )
+    embed.add_field(
+        name="🗳️ Voting & Polls",
+        value=(
+            "`/votecreate` — Create a single skin rise/fall vote.\n"
+            "`/comparevotecreate` — Create a comparison vote between two skins.\n"
+            "`/clearvotevalue` — Reset a skin's community voted value."
         ),
         inline=False
     )
     embed.add_field(
         name="🛡️ Staff & Admin Commands",
         value=(
-            "`/say [message] [channel]` — Send a message through the bot (`Say`).\n"
-            "`/link` & channel setup commands — Configure boards and cross-server links (`ChannelSet`)."
+            "`/say [message] [channel]` — Send a message as the bot (`Say`).\n"
+            "`/accessrole` — Manage role permissions for bot commands.\n"
+            "`/link` — Connect cross-server features using secure tokens.\n"
+            "`/postupdatelog` — Post official update logs."
         ),
         inline=False
     )
@@ -1084,20 +1105,60 @@ async def clearvotevalue(interaction: discord.Interaction, skin: str):
 async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
     await interaction.response.send_message("✅ Alias added.", ephemeral=True)
 
-@bot.tree.command(name="value", description="Check skin value")
+@bot.tree.command(name="value", description="Check skin value, demand, and historical graph")
 async def value(interaction: discord.Interaction, skin: str):
+    if not await check_license_predicate(interaction):
+        return
     eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
     resolved_skin, ambiguous_list = resolve_skin(interaction.guild.id, skin)
     if ambiguous_list:
-        await interaction.response.send_message(f"❌ Ambiguous skin match.", ephemeral=True)
+        await interaction.response.send_message(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous_list)}?", ephemeral=True)
         return
+    
     c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
     row = c.fetchone()
     if not row:
         await interaction.response.send_message(f"❌ Skin **{skin}** not found.", ephemeral=True)
         return
+    
     set_val, voted_val, demand = row
-    await interaction.response.send_message(f"🦖 **{resolved_skin.title()}** — Set Value: `{set_val}` | Voted: `{voted_val}` | Demand: `{demand}`", ephemeral=True)
+
+    # Fetch history for graph rendering
+    c.execute("SELECT date, voted_val FROM history WHERE guild_id = ? AND name = ? ORDER BY date ASC", (eff_id, resolved_skin))
+    history_rows = c.fetchall()
+
+    file = None
+    if history_rows:
+        dates = [r[0] for r in history_rows]
+        values = [r[1] for r in history_rows]
+
+        plt.figure(figsize=(6, 3))
+        plt.plot(dates, values, marker='o', color='#5865F2', linewidth=2)
+        plt.title(f"{resolved_skin.title()} Value History", color='white')
+        plt.xlabel("Date", color='white')
+        plt.ylabel("Voted Value", color='white')
+        plt.xticks(rotation=45, color='white')
+        plt.yticks(color='white')
+        plt.gca().set_facecolor('#2f3136')
+        plt.gcf().patch.set_facecolor('#2f3136')
+        plt.tight_layout()
+
+        buf = io.BytesIO()
+        plt.savefig(buf, format='png', facecolor='#2f3136')
+        buf.seek(0)
+        plt.close()
+        file = discord.File(buf, filename="value_history.png")
+
+    embed = discord.Embed(title=f"🦖 {resolved_skin.title()} Market Stats", color=discord.Color.blurple())
+    embed.add_field(name="🛡️ Set Value", value=f"`{set_val}`", inline=True)
+    embed.add_field(name="🗳️ Voted Value", value=f"`{voted_val}`", inline=True)
+    embed.add_field(name="📊 Demand", value=f"`{demand}`", inline=True)
+
+    if file:
+        embed.set_image(url="attachment://value_history.png")
+        await interaction.response.send_message(embed=embed, file=file, ephemeral=True)
+    else:
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="wfl", description="Post WFL poll")
 async def wfl(interaction: discord.Interaction, my: str, their: str):
