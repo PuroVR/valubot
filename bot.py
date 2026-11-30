@@ -18,7 +18,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 123456789012345678
+BOT_OWNER_ID = 1485768250963787911
 
 # --- VERSION TRACKING ---
 BOT_VERSION = "P3.6-S"
