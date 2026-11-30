@@ -20,7 +20,7 @@ raw_guilds = os.getenv("GUILD_IDS") or os.getenv("GUILD_ID", "")
 GUILD_IDS = [int(g.strip()) for g in raw_guilds.split(",") if g.strip().isdigit()]
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 123456789012345678
+BOT_OWNER_ID = 1485768250963787911
 
 # --- VERSION TRACKING ---
 BOT_VERSION = "v2.3.9"
