@@ -13,18 +13,15 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-# Import master values catalog
-from values import MASTER_VALUES
-
 # Load variables from the .env file
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 123456789012345678
+BOT_OWNER_ID = 1485768250963787911
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v3.2"
+BOT_VERSION = "v3.4-S"
 LAST_UPDATE_DATE = "2026-11-30"
 
 intents = discord.Intents.default()
@@ -84,6 +81,8 @@ c.execute('''CREATE TABLE IF NOT EXISTS lf_listings
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT, expires_at TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS valuelist_settings 
              (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER)''')
+c.execute('''CREATE TABLE IF NOT EXISTS valuereference_settings 
+             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
              (guild_id INTEGER PRIMARY KEY, pub_channel_id INTEGER, priv_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS vote_role_settings 
@@ -341,7 +340,7 @@ async def update_valuelist_board(guild: discord.Guild):
     skins = c.fetchall()
     embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
     if not skins:
-        embed.description = "No skins tracked yet! Use `/setvalue` to add some."
+        embed.description = "No skins tracked yet! Set up your reference channel and run `/valuerefresh`."
     else:
         categories = {}
         for name, set_val, voted_val, demand, cat in skins:
@@ -399,13 +398,14 @@ async def periodic_lf_board_update():
 # --- COMMAND DEPLOYMENT & AUDIT LOGGING ---
 EXPECTED_COMMANDS = [
     "generatekey", "revokekey", "key", "accessrole", "link",
-    "help", "info", "postupdatelog",
+    "help", "info", "postupdatelog", "say",
     "blacklistroleset", "blacklist",
     "pollchannelset", "setvoterole", "wflchannelset", "lfchannelset",
-    "valuelistchannelset", "tsubchannelsetpub", "tsubchannelsetpriv",
+    "valuelistchannelset", "valuereference", "valuerefresh",
+    "tsubchannelsetpub", "tsubchannelsetpriv",
     "tradeimpactroleadd", "tradeimpactroleview",
     "votecreate", "comparevotecreate", "resend",
-    "setvalue", "removevalue", "clearvotevalue", "aliasadd", "value",
+    "clearvotevalue", "aliasadd", "value",
     "wfl", "tradesettings", "tradeblock", "trade", "addoffer", "removeoffer",
     "lfcreate", "lfsearch", "lfremove", "tradesubmit"
 ]
@@ -415,21 +415,6 @@ async def on_ready():
     print("\n==========================================")
     print(f"Starting ValU Bot ({BOT_VERSION}) Command Audit...")
     print("==========================================")
-
-    # --- SYNC MASTER VALUES FROM values.py ---
-    for skin_name, data in MASTER_VALUES.items():
-        for guild in bot.guilds:
-            eff_id = get_effective_guild_id(guild.id, "ValueList")
-            c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-            row = c.fetchone()
-            if not row:
-                c.execute(
-                    "INSERT INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
-                    (eff_id, skin_name, data["value"], data["value"], data["demand"], data["category"])
-                )
-            for alias in data.get("aliases", []):
-                c.execute("REPLACE INTO skin_aliases (guild_id, alias, skin_name) VALUES (?, ?, ?)", (eff_id, alias, skin_name))
-    conn.commit()
 
     registered_cmds = {cmd.name: cmd for cmd in bot.tree.get_commands()}
     missing_count = 0
@@ -561,7 +546,8 @@ async def key_cmd(interaction: discord.Interaction, key: str):
         app_commands.Choice(name="AliasAdd", value="AliasAdd"),
         app_commands.Choice(name="Resend", value="Resend"),
         app_commands.Choice(name="ClearVoteValue", value="ClearVoteValue"),
-        app_commands.Choice(name="ChannelSet", value="ChannelSet")
+        app_commands.Choice(name="ChannelSet", value="ChannelSet"),
+        app_commands.Choice(name="Say", value="Say")
     ]
 )
 async def accessrole(interaction: discord.Interaction, action: str, role: discord.Role = None, permission: str = None):
@@ -1253,23 +1239,24 @@ async def help_cmd(interaction: discord.Interaction):
         embed.add_field(
             name="👑 Server Owner Access Management",
             value=(
-                "`/accessrole [add/revoke/view] [@role] [permission]` — Grant or revoke bot admin permissions (`All`, `ValueEdits`, `VoidPosts`, `Blacklist`, `AliasAdd`, `Resend`, `ClearVoteValue`, `ChannelSet`).\n"
+                "`/accessrole [add/revoke/view] [@role] [permission]` — Grant or revoke bot admin permissions (`All`, `ValueEdits`, `VoidPosts`, `Blacklist`, `AliasAdd`, `Resend`, `ClearVoteValue`, `ChannelSet`, `Say`).\n"
                 "`/key [key]` — Activate or renew this server's bot license."
             ),
             inline=False
         )
     if interaction.user.id == interaction.guild.owner_id or any(
         has_bot_permission(interaction.guild, interaction.user, p)
-        for p in ["ValueEdits", "VoidPosts", "Blacklist", "AliasAdd", "Resend", "ClearVoteValue", "ChannelSet"]
+        for p in ["ValueEdits", "VoidPosts", "Blacklist", "AliasAdd", "Resend", "ClearVoteValue", "ChannelSet", "Say"]
     ):
         embed.add_field(
             name="🛡️ Staff & Admin Commands",
             value=(
-                "`/setvalue` & `/removevalue` — Add, edit, or delete skins (`ValueEdits`).\n"
+                "`/valuereference` & `/valuerefresh` — Configure and scan channel-based skin catalogs (`ValueEdits`).\n"
                 "`/clearvotevalue` — Reset voted value back to Set Value (`ClearVoteValue`).\n"
                 "`/aliasadd` — Add skin abbreviations (`AliasAdd`).\n"
                 "`/blacklistroleset` & `/blacklist` — Manage blacklisted users (`Blacklist`).\n"
                 "`/resend` — Fix broken older bot posts (`Resend`).\n"
+                "`/say [message] [channel]` — Send a message through the bot (`Say`).\n"
                 "`/link` & channel setup commands — Configure boards, polls, and cross-server links (`ChannelSet`)."
             ),
             inline=False
@@ -1293,7 +1280,7 @@ async def info(interaction: discord.Interaction):
     embed.add_field(name="📦 Total Items Tracked", value=f"**{total_skins}** skins", inline=True)
     await interaction.response.send_message(embed=embed)
 
-# --- UPDATE LOG COMMAND ---
+# --- UPDATE LOG & SAY COMMANDS ---
 @bot.tree.command(name="postupdatelog", description="Admin: Post the official bot update log and current version")
 async def postupdatelog(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await check_access_predicate(interaction, "ChannelSet"):
@@ -1305,10 +1292,10 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         timestamp=datetime.datetime.now()
     )
     embed.add_field(
-        name="V3.2",
+        name="V3.4-S",
         value=(
-            "• Integrated static skin catalog sync via `values.py`.\n"
-            "• Separated master configuration values from runtime community databases."
+            "• Replaced manual set/remove commands with channel-based catalog scanning (`/valuereference` & `/valuerefresh`), gated by `ValueEdits`.\n"
+            "• Added `/say [message] [channel]` with dedicated `Say` role permission support in `/accessrole`."
         ),
         inline=False
     )
@@ -1317,6 +1304,17 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     try:
         await channel.send(embed=embed)
         await interaction.response.send_message(f"✅ Update log successfully posted to {channel.mention}!", ephemeral=True)
+    except discord.Forbidden:
+        await interaction.response.send_message("❌ Bot lacks permission to send messages in that channel.", ephemeral=True)
+
+@bot.tree.command(name="say", description="Send a message as the bot to a specified channel")
+async def say_cmd(interaction: discord.Interaction, message: str, channel: discord.TextChannel = None):
+    if not await check_access_predicate(interaction, "Say"):
+        return
+    target_channel = channel or interaction.channel
+    try:
+        await target_channel.send(message)
+        await interaction.response.send_message(f"✅ Message sent to {target_channel.mention}.", ephemeral=True)
     except discord.Forbidden:
         await interaction.response.send_message("❌ Bot lacks permission to send messages in that channel.", ephemeral=True)
 
@@ -1394,6 +1392,97 @@ async def valuelistchannelset(interaction: discord.Interaction, channel: discord
     await interaction.response.send_message(f"✅ Value list board channel set to {channel.mention}. Posting live list...", ephemeral=True)
     await update_valuelist_board(interaction.guild)
 
+@bot.tree.command(name="valuereference", description="Set the reference channel to scan for skin values, demand, and tiers")
+async def valuereference(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not await check_access_predicate(interaction, "ValueEdits"):
+        return
+    c.execute("REPLACE INTO valuereference_settings (guild_id, channel_id) VALUES (?, ?)", (interaction.guild.id, channel.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Value reference channel set to {channel.mention}. Run `/valuerefresh` to scan and update values from it.", ephemeral=True)
+
+@bot.tree.command(name="valuerefresh", description="Scan the reference channel and update skin values, demand, and tiers")
+async def valuerefresh(interaction: discord.Interaction):
+    if not await check_access_predicate(interaction, "ValueEdits"):
+        return
+    
+    c.execute("SELECT channel_id FROM valuereference_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        await interaction.response.send_message("❌ No reference channel has been set yet! Use `/valuereference [channel]` first.", ephemeral=True)
+        return
+    
+    channel = interaction.guild.get_channel(row[0])
+    if not channel:
+        await interaction.response.send_message("❌ The configured reference channel could not be found.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    
+    eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+    count_added = 0
+    count_updated = 0
+
+    try:
+        async for message in channel.history(limit=500):
+            text_to_parse = message.content
+            if not text_to_parse and message.embeds:
+                emb = message.embeds[0]
+                text_to_parse = f"{emb.title or ''}\n{emb.description or ''}\n" + "\n".join([f"{f.name}: {f.value}" for f in emb.fields])
+
+            if not text_to_parse:
+                continue
+
+            lines = [line.strip() for line in text_to_parse.split('\n') if line.strip()]
+            skin_name, val, demand, tier = None, None, "8/8", "Uncategorized"
+
+            # Parse labeled lines
+            for line in lines:
+                lower_line = line.lower()
+                if lower_line.startswith("skin:") or lower_line.startswith("item:"):
+                    skin_name = line.split(":", 1)[1].strip().lower()
+                elif lower_line.startswith("value:") or lower_line.startswith("set value:"):
+                    try:
+                        val = float(line.split(":", 1)[1].strip().replace(",", ""))
+                    except ValueError:
+                        pass
+                elif lower_line.startswith("demand:"):
+                    demand = line.split(":", 1)[1].strip()
+                elif lower_line.startswith("tier:") or lower_line.startswith("category:") or lower_line.startswith("cat:"):
+                    tier = line.split(":", 1)[1].strip()
+
+            # Fallback for strict order (Skin, Value, Demand, Tier) if labels aren't used
+            if not skin_name and len(lines) >= 2:
+                skin_name = lines[0].lower()
+                try:
+                    val = float(lines[1].replace(",", ""))
+                except ValueError:
+                    pass
+                if len(lines) >= 3:
+                    demand = lines[2]
+                if len(lines) >= 4:
+                    tier = lines[3]
+
+            if skin_name and val is not None:
+                c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+                existing = c.fetchone()
+                voted_val = existing[0] if existing else val
+                
+                today = datetime.date.today().strftime("%Y-%m-%d")
+                c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
+                          (eff_id, skin_name, val, voted_val, demand, tier))
+                c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
+                          (eff_id, skin_name, val, voted_val, today))
+                if existing:
+                    count_updated += 1
+                else:
+                    count_added += 1
+
+        conn.commit()
+        await update_valuelist_board(interaction.guild)
+        await interaction.followup.send(f"✅ Successfully refreshed reference channel! Added **{count_added}** new skins and updated **{count_updated}** existing skins.", ephemeral=True)
+    except Exception as e:
+        await interaction.followup.send(f"❌ An error occurred while scanning the channel: {e}", ephemeral=True)
+
 @bot.tree.command(name="tsubchannelsetpub", description="Set public channel for community trade voting posts")
 async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await check_access_predicate(interaction, "ChannelSet"):
@@ -1458,7 +1547,7 @@ async def votecreate(interaction: discord.Interaction, skin: str, rise_or_fall: 
 
     c.execute("SELECT name FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
     if not c.fetchone():
-        await interaction.response.send_message(f"❌ Skin **{skin}** does not exist in the database! Add it with `/setvalue` first.", ephemeral=True)
+        await interaction.response.send_message(f"❌ Skin **{skin}** does not exist in the database! Update your reference channel and run `/valuerefresh`.", ephemeral=True)
         return
 
     poll_guild_id = get_effective_guild_id(interaction.guild.id, "ValuePolls")
@@ -1619,68 +1708,6 @@ async def resend(interaction: discord.Interaction, messageid: str):
     await interaction.response.send_message("🗑️ Could not recover that post format, so the old message was deleted.", ephemeral=True)
 
 # --- ECONOMY / SKIN COMMANDS ---
-@bot.tree.command(name="setvalue", description="Set official Set Value of a skin with demand (e.g. 8/8) and category")
-async def setvalue(interaction: discord.Interaction, skin: str, value: float, demand: str = "8/8", category: str = "Uncategorized"):
-    if not await check_access_predicate(interaction, "ValueEdits"):
-        return
-    eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
-    skin_key = skin.lower().strip()
-    
-    # 1. Update SQLite database & history
-    today = datetime.date.today().strftime("%Y-%m-%d")
-    c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_key))
-    row = c.fetchone()
-    voted_val = row[0] if row else value
-    c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)", (eff_id, skin_key, value, voted_val, demand, category))
-    c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)", (eff_id, skin_key, value, voted_val, today))
-    conn.commit()
-
-    # 2. Automatically update values.py file on disk
-    try:
-        if skin_key in MASTER_VALUES:
-            MASTER_VALUES[skin_key]["value"] = value
-            MASTER_VALUES[skin_key]["demand"] = demand
-            MASTER_VALUES[skin_key]["category"] = category
-        else:
-            MASTER_VALUES[skin_key] = {"value": value, "demand": demand, "category": category, "aliases": []}
-            
-        with open("values.py", "w") as f:
-            f.write(f"# values.py\n\nMASTER_VALUES = {repr(MASTER_VALUES)}\n")
-    except Exception as e:
-        print(f"[WARNING] Could not auto-update values.py file: {e}")
-
-    await update_valuelist_board(interaction.guild)
-    await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}** (Demand: `{demand}`) and saved to `values.py`!", ephemeral=True)
-
-@bot.tree.command(name="removevalue", description="Permanently remove a skin from database, search, and live list (Exact name required)")
-async def removevalue(interaction: discord.Interaction, skin: str):
-    if not await check_access_predicate(interaction, "ValueEdits"):
-        return
-    eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
-    skin_key = skin.lower().strip()
-    c.execute("SELECT name FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_key))
-    if not c.fetchone():
-        await interaction.response.send_message(f"❌ Exact skin name **'{skin}'** not found in the database. (Aliases are not accepted for this command).", ephemeral=True)
-        return
-    
-    c.execute("DELETE FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_key))
-    c.execute("DELETE FROM history WHERE guild_id = ? AND name = ?", (eff_id, skin_key))
-    c.execute("DELETE FROM skin_aliases WHERE guild_id = ? AND skin_name = ?", (eff_id, skin_key))
-    c.execute("DELETE FROM votes WHERE guild_id = ? AND skin_name = ?", (eff_id, skin_key))
-    conn.commit()
-
-    # Remove from values.py if present
-    try:
-        if skin_key in MASTER_VALUES:
-            del MASTER_VALUES[skin_key]
-            with open("values.py", "w") as f:
-                f.write(f"# values.py\n\nMASTER_VALUES = {repr(MASTER_VALUES)}\n")
-    except Exception as e:
-        print(f"[WARNING] Could not remove from values.py: {e}")
-
-    await update_valuelist_board(interaction.guild)
-    await interaction.response.send_message(f"✅ Successfully deleted **{skin_key.title()}** from memory, search, and the live value list.", ephemeral=True)
-
 @bot.tree.command(name="clearvotevalue", description="Reset a skin's voted value back to its Set Value and clear votes")
 async def clearvotevalue(interaction: discord.Interaction, skin: str):
     if not await check_access_predicate(interaction, "ClearVoteValue"):
@@ -1722,17 +1749,6 @@ async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
         return
     c.execute("REPLACE INTO skin_aliases (guild_id, alias, skin_name) VALUES (?, ?, ?)", (eff_id, alias_key, resolved_skin))
     conn.commit()
-
-    # Add to values.py aliases if present
-    try:
-        if resolved_skin in MASTER_VALUES:
-            if alias_key not in MASTER_VALUES[resolved_skin]["aliases"]:
-                MASTER_VALUES[resolved_skin]["aliases"].append(alias_key)
-                with open("values.py", "w") as f:
-                    f.write(f"# values.py\n\nMASTER_VALUES = {repr(MASTER_VALUES)}\n")
-    except Exception as e:
-        print(f"[WARNING] Could not update alias in values.py: {e}")
-
     await interaction.response.send_message(f"✅ Added abbreviation **{alias_key}** for skin **{resolved_skin.title()}**.", ephemeral=True)
 
 @bot.tree.command(name="value", description="Check a skin's Set Value, Voted Value, and history graph")
