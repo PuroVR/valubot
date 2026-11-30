@@ -13,16 +13,19 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+# Import master values catalog
+from values import MASTER_VALUES
+
 # Load variables from the .env file
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 1485768250963787911
+BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "v3.1-E"
-LAST_UPDATE_DATE = "2026-11-29"
+BOT_VERSION = "v3.2"
+LAST_UPDATE_DATE = "2026-11-30"
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -412,6 +415,21 @@ async def on_ready():
     print("\n==========================================")
     print(f"Starting ValU Bot ({BOT_VERSION}) Command Audit...")
     print("==========================================")
+
+    # --- SYNC MASTER VALUES FROM values.py ---
+    for skin_name, data in MASTER_VALUES.items():
+        for guild in bot.guilds:
+            eff_id = get_effective_guild_id(guild.id, "ValueList")
+            c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+            row = c.fetchone()
+            if not row:
+                c.execute(
+                    "INSERT INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
+                    (eff_id, skin_name, data["value"], data["value"], data["demand"], data["category"])
+                )
+            for alias in data.get("aliases", []):
+                c.execute("REPLACE INTO skin_aliases (guild_id, alias, skin_name) VALUES (?, ?, ?)", (eff_id, alias, skin_name))
+    conn.commit()
 
     registered_cmds = {cmd.name: cmd for cmd in bot.tree.get_commands()}
     missing_count = 0
@@ -1287,10 +1305,10 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         timestamp=datetime.datetime.now()
     )
     embed.add_field(
-        name="V3.1",
+        name="V3.2",
         value=(
-            "• Fixed slash command deployment across all servers (automatic global & per-server sync on startup and join).\n"
-            "• Added startup command audit log verifying every command loads properly."
+            "• Integrated static skin catalog sync via `values.py`.\n"
+            "• Separated master configuration values from runtime community databases."
         ),
         inline=False
     )
@@ -1607,6 +1625,8 @@ async def setvalue(interaction: discord.Interaction, skin: str, value: float, de
         return
     eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
     skin_key = skin.lower().strip()
+    
+    # 1. Update SQLite database & history
     today = datetime.date.today().strftime("%Y-%m-%d")
     c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_key))
     row = c.fetchone()
@@ -1614,8 +1634,23 @@ async def setvalue(interaction: discord.Interaction, skin: str, value: float, de
     c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)", (eff_id, skin_key, value, voted_val, demand, category))
     c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)", (eff_id, skin_key, value, voted_val, today))
     conn.commit()
+
+    # 2. Automatically update values.py file on disk
+    try:
+        if skin_key in MASTER_VALUES:
+            MASTER_VALUES[skin_key]["value"] = value
+            MASTER_VALUES[skin_key]["demand"] = demand
+            MASTER_VALUES[skin_key]["category"] = category
+        else:
+            MASTER_VALUES[skin_key] = {"value": value, "demand": demand, "category": category, "aliases": []}
+            
+        with open("values.py", "w") as f:
+            f.write(f"# values.py\n\nMASTER_VALUES = {repr(MASTER_VALUES)}\n")
+    except Exception as e:
+        print(f"[WARNING] Could not auto-update values.py file: {e}")
+
     await update_valuelist_board(interaction.guild)
-    await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}** (Demand: `{demand}`) under category **{category}**.", ephemeral=True)
+    await interaction.response.send_message(f"✅ **{skin_key.title()}** official **Set Value** updated to **{value}** (Demand: `{demand}`) and saved to `values.py`!", ephemeral=True)
 
 @bot.tree.command(name="removevalue", description="Permanently remove a skin from database, search, and live list (Exact name required)")
 async def removevalue(interaction: discord.Interaction, skin: str):
@@ -1633,6 +1668,15 @@ async def removevalue(interaction: discord.Interaction, skin: str):
     c.execute("DELETE FROM skin_aliases WHERE guild_id = ? AND skin_name = ?", (eff_id, skin_key))
     c.execute("DELETE FROM votes WHERE guild_id = ? AND skin_name = ?", (eff_id, skin_key))
     conn.commit()
+
+    # Remove from values.py if present
+    try:
+        if skin_key in MASTER_VALUES:
+            del MASTER_VALUES[skin_key]
+            with open("values.py", "w") as f:
+                f.write(f"# values.py\n\nMASTER_VALUES = {repr(MASTER_VALUES)}\n")
+    except Exception as e:
+        print(f"[WARNING] Could not remove from values.py: {e}")
 
     await update_valuelist_board(interaction.guild)
     await interaction.response.send_message(f"✅ Successfully deleted **{skin_key.title()}** from memory, search, and the live value list.", ephemeral=True)
@@ -1678,6 +1722,17 @@ async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
         return
     c.execute("REPLACE INTO skin_aliases (guild_id, alias, skin_name) VALUES (?, ?, ?)", (eff_id, alias_key, resolved_skin))
     conn.commit()
+
+    # Add to values.py aliases if present
+    try:
+        if resolved_skin in MASTER_VALUES:
+            if alias_key not in MASTER_VALUES[resolved_skin]["aliases"]:
+                MASTER_VALUES[resolved_skin]["aliases"].append(alias_key)
+                with open("values.py", "w") as f:
+                    f.write(f"# values.py\n\nMASTER_VALUES = {repr(MASTER_VALUES)}\n")
+    except Exception as e:
+        print(f"[WARNING] Could not update alias in values.py: {e}")
+
     await interaction.response.send_message(f"✅ Added abbreviation **{alias_key}** for skin **{resolved_skin.title()}**.", ephemeral=True)
 
 @bot.tree.command(name="value", description="Check a skin's Set Value, Voted Value, and history graph")
