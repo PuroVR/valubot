@@ -1002,7 +1002,7 @@ async def tradeblock(interaction: discord.Interaction, user: discord.Member):
     await interaction.response.send_message("✅ User blocked from trading.", ephemeral=True)
 
 @bot.tree.command(name="trade", description="Open trade")
-async def trade(interaction: discord.Intersection, user: discord.Member):
+async def trade(interaction: discord.Interaction, user: discord.Member):
     await interaction.response.send_message("✅ Trade channel opened.", ephemeral=True)
 
 @bot.tree.command(name="addoffer", description="Add offer")
