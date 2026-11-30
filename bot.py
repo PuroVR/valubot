@@ -1107,38 +1107,44 @@ async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
 
 @bot.tree.command(name="value", description="Check skin value, demand, and historical graph")
 async def value(interaction: discord.Interaction, skin: str):
+    await interaction.response.defer(ephemeral=True)
+
     if not await check_license_predicate(interaction):
         return
     eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
     resolved_skin, ambiguous_list = resolve_skin(interaction.guild.id, skin)
     if ambiguous_list:
-        await interaction.response.send_message(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous_list)}?", ephemeral=True)
+        await interaction.followup.send(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous_list)}?", ephemeral=True)
         return
     
     c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
     row = c.fetchone()
     if not row:
-        await interaction.response.send_message(f"❌ Skin **{skin}** not found.", ephemeral=True)
+        await interaction.followup.send(f"❌ Skin **{skin}** not found.", ephemeral=True)
         return
     
     set_val, voted_val, demand = row
 
-    # Fetch history for graph rendering
-    c.execute("SELECT date, voted_val FROM history WHERE guild_id = ? AND name = ? ORDER BY date ASC", (eff_id, resolved_skin))
+    # Fetch both set_val and voted_val history for graph rendering
+    c.execute("SELECT date, set_val, voted_val FROM history WHERE guild_id = ? AND name = ? ORDER BY date ASC", (eff_id, resolved_skin))
     history_rows = c.fetchall()
 
     file = None
     if history_rows:
         dates = [r[0] for r in history_rows]
-        values = [r[1] for r in history_rows]
+        set_values = [r[1] for r in history_rows]
+        voted_values = [r[2] for r in history_rows]
 
         plt.figure(figsize=(6, 3))
-        plt.plot(dates, values, marker='o', color='#5865F2', linewidth=2)
+        plt.plot(dates, set_values, marker='o', color='#ed4245', linewidth=2, label='Set Value')
+        plt.plot(dates, voted_values, marker='s', color='#5865F2', linewidth=2, label='Voted Value')
+        
         plt.title(f"{resolved_skin.title()} Value History", color='white')
         plt.xlabel("Date", color='white')
-        plt.ylabel("Voted Value", color='white')
+        plt.ylabel("Value", color='white')
         plt.xticks(rotation=45, color='white')
         plt.yticks(color='white')
+        plt.legend(facecolor='#2f3136', edgecolor='none', labelcolor='white')
         plt.gca().set_facecolor('#2f3136')
         plt.gcf().patch.set_facecolor('#2f3136')
         plt.tight_layout()
@@ -1156,9 +1162,9 @@ async def value(interaction: discord.Interaction, skin: str):
 
     if file:
         embed.set_image(url="attachment://value_history.png")
-        await interaction.response.send_message(embed=embed, file=file, ephemeral=True)
+        await interaction.followup.send(embed=embed, file=file)
     else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed)
 
 @bot.tree.command(name="wfl", description="Post WFL poll")
 async def wfl(interaction: discord.Interaction, my: str, their: str):
