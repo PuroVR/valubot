@@ -13,9 +13,6 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-# Import master values catalog
-from values import MASTER_VALUES
-
 # Load variables from the .env file
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -480,7 +477,7 @@ async def update_valuelist_board(guild: discord.Guild):
     skins = c.fetchall()
     embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
     if not skins:
-        embed.description = "No skins tracked yet! Set up your reference channel and run `/vupdate`."
+        embed.description = "No verified skins tracked yet! Add valid messages to your reference channel and run `/vupdate`."
     else:
         categories = {}
         for name, set_val, voted_val, demand, cat in skins:
@@ -555,21 +552,6 @@ async def on_ready():
     print("\n==========================================")
     print(f"Starting ValU Bot ({BOT_VERSION}) Command Audit...")
     print("==========================================")
-
-    # --- SYNC MASTER VALUES FROM values.py IF DESIRED ---
-    for skin_name, data in MASTER_VALUES.items():
-        for guild in bot.guilds:
-            eff_id = get_effective_guild_id(guild.id, "ValueList")
-            c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-            row = c.fetchone()
-            if not row:
-                c.execute(
-                    "INSERT INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
-                    (eff_id, skin_name, data["value"], data["value"], data["demand"], data["category"])
-                )
-            for alias in data.get("aliases", []):
-                c.execute("REPLACE INTO skin_aliases (guild_id, alias, skin_name) VALUES (?, ?, ?)", (eff_id, alias, skin_name))
-    conn.commit()
 
     registered_cmds = {cmd.name: cmd for cmd in bot.tree.get_commands()}
     missing_count = 0
@@ -1044,7 +1026,7 @@ async def lfremove(interaction: discord.Interaction, listing_id: int):
     await interaction.response.send_message("✅ LF listing removed.", ephemeral=True)
 
 @bot.tree.command(name="tradesubmit", description="Submit trade")
-async def tradesubmit(interaction: discord.Interaction, proof: discord.Attachment, your_skins: str, their_skins: str, their_user:str, your_user: str = "None", time_completed: str = "None", your_dna_offered: int = 0, their_dna_offered: int = 0):
+async def tradesubmit(interaction: discord.Interaction, proof: discord.Attachment, your_skins: str, their_skins: str, their_user: str, your_user: str = "None", time_completed: str = "None", your_dna_offered: int = 0, their_dna_offered: int = 0):
     await interaction.response.send_message("✅ Trade submitted.", ephemeral=True)
 
 bot.run(DISCORD_TOKEN)
