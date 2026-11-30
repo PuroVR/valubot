@@ -18,7 +18,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 1485768250963787911
+BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
 BOT_VERSION = "v3.1"
@@ -408,16 +408,6 @@ EXPECTED_COMMANDS = [
 ]
 
 @bot.event
-async def on_guild_join(guild: discord.Guild):
-    print(f"\n[GUILD JOIN] Joined new server: {guild.name} ({guild.id}). Syncing commands...")
-    try:
-        bot.tree.copy_global_to(guild=guild)
-        synced = await bot.tree.sync(guild=guild)
-        print(f"[SYNC OK] Successfully synced {len(synced)} commands to {guild.name} ({guild.id}).")
-    except Exception as e:
-        print(f"[SYNC FAILED] Could not sync commands to {guild.name} ({guild.id}): {e}")
-
-@bot.event
 async def on_ready():
     print("\n==========================================")
     print(f"Starting ValU Bot ({BOT_VERSION}) Command Audit...")
@@ -437,20 +427,21 @@ async def on_ready():
     print(f"Command Audit Complete: {len(registered_cmds)}/{len(EXPECTED_COMMANDS)} commands active ({missing_count} missing).")
     print("------------------------------------------")
 
-    # Sync commands globally AND to every connected server immediately
+    # Remove old guild-specific duplicates so only global commands remain
+    for guild in bot.guilds:
+        try:
+            bot.tree.clear_commands(guild=guild)
+            await bot.tree.sync(guild=guild)
+            print(f"[CLEANUP] Cleared duplicate guild commands in {guild.name} ({guild.id}).")
+        except Exception as e:
+            print(f"[CLEANUP ERROR] {guild.name} ({guild.id}) -> {e}")
+
+    # Sync single global command set across all servers
     try:
         global_synced = await bot.tree.sync()
         print(f"[GLOBAL SYNC] Synced {len(global_synced)} commands globally.")
     except Exception as e:
         print(f"[GLOBAL SYNC ERROR] {e}")
-
-    for guild in bot.guilds:
-        try:
-            bot.tree.copy_global_to(guild=guild)
-            guild_synced = await bot.tree.sync(guild=guild)
-            print(f"[GUILD SYNC] {guild.name} ({guild.id}) -> {len(guild_synced)} commands synced.")
-        except Exception as e:
-            print(f"[GUILD SYNC ERROR] {guild.name} ({guild.id}) -> {e}")
 
     if not periodic_value_list_update.is_running():
         periodic_value_list_update.start()
