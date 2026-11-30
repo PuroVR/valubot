@@ -18,7 +18,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 1485768250963787911
+BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
 BOT_VERSION = "P3.5-S"
@@ -936,9 +936,17 @@ async def help_cmd(interaction: discord.Interaction):
         return
     embed = discord.Embed(title=f"🦖 ValU Bot Help Menu ({BOT_VERSION})", description="Here is a breakdown of all available commands:", color=discord.Color.blurple())
     embed.add_field(
+        name="📊 Values & Market",
+        value=(
+            "`/value [skin]` — Check a skin's values and demand.\n"
+            "`/vupdate` — Scan reference channel to sync values and prune unlisted items (`ValueEdits`).\n"
+            "`/valuereference` — Set the reference channel (`ValueEdits`)."
+        ),
+        inline=False
+    )
+    embed.add_field(
         name="🛡️ Staff & Admin Commands",
         value=(
-            "`/valuereference` & `/vupdate` — Configure and scan reference channel catalogs (`ValueEdits`).\n"
             "`/say [message] [channel]` — Send a message through the bot (`Say`).\n"
             "`/link` & channel setup commands — Configure boards and cross-server links (`ChannelSet`)."
         ),
@@ -962,7 +970,7 @@ async def info(interaction: discord.Interaction):
 async def postupdatelog(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await check_access_predicate(interaction, "ChannelSet"):
         return
-    embed = discord.Embed(title=f"🚀 Update {BOT_VERSION}", description="Latest improvements loaded.", color=discord.Color.green())
+    embed = discord.Embed(title=f"🚀 Update {BOT_VERSION}", description="Latest reference-driven improvements loaded.", color=discord.Color.green())
     await channel.send(embed=embed)
     await interaction.response.send_message("✅ Update log posted.", ephemeral=True)
 
@@ -1078,7 +1086,18 @@ async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
 
 @bot.tree.command(name="value", description="Check skin value")
 async def value(interaction: discord.Interaction, skin: str):
-    await interaction.response.send_message("✅ Value checked.", ephemeral=True)
+    eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+    resolved_skin, ambiguous_list = resolve_skin(interaction.guild.id, skin)
+    if ambiguous_list:
+        await interaction.response.send_message(f"❌ Ambiguous skin match.", ephemeral=True)
+        return
+    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
+    row = c.fetchone()
+    if not row:
+        await interaction.response.send_message(f"❌ Skin **{skin}** not found.", ephemeral=True)
+        return
+    set_val, voted_val, demand = row
+    await interaction.response.send_message(f"🦖 **{resolved_skin.title()}** — Set Value: `{set_val}` | Voted: `{voted_val}` | Demand: `{demand}`", ephemeral=True)
 
 @bot.tree.command(name="wfl", description="Post WFL poll")
 async def wfl(interaction: discord.Interaction, my: str, their: str):
