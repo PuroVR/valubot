@@ -18,7 +18,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 1485768250963787911
+BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
 BOT_VERSION = "P3.6-S"
@@ -591,6 +591,26 @@ class CompareSkinVoteView(discord.ui.View):
 class TradeTicketView(discord.ui.View):
     def __init__(self, creator_id: int, target_id: int):
         super().__init__(timeout=None)
+        self.creator_id = creator_id
+        self.target_id = target_id
+
+    @discord.ui.button(label="🔒 Close Trade", style=discord.ButtonStyle.red, custom_id="close_trade_ticket")
+    async def close_trade_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        c.execute("SELECT user1_id, user2_id FROM active_trades WHERE channel_id = ?", (interaction.channel.id,))
+        row = c.fetchone()
+        if row:
+            u1_id, u2_id = row
+            if interaction.user.id not in (u1_id, u2_id) and not interaction.user.guild_permissions.manage_channels:
+                await interaction.response.send_message("❌ Only trade participants or staff can close this ticket.", ephemeral=True)
+                return
+        c.execute("DELETE FROM active_trades WHERE channel_id = ?", (interaction.channel.id,))
+        conn.commit()
+        await interaction.response.send_message("🔒 Closing trade channel in 3 seconds...")
+        await asyncio.sleep(3)
+        try:
+            await interaction.channel.delete(reason="Trade ticket closed")
+        except Exception:
+            pass
 
 class ADView(discord.ui.View):
     def __init__(self):
@@ -993,7 +1013,7 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         return
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
-        description="• Fixed `/clearvotevalue` to properly reset a skin's voted value back to its set value and log the reset in the value history graph.",
+        description="• Fixed `/trade` to successfully instantiate private negotiation channels with error logging ([❌] Trade command failed).\n• Fixed `/clearvotevalue` to properly reset voted values.",
         color=discord.Color.green()
     )
     await channel.send(embed=embed)
@@ -1158,7 +1178,6 @@ async def value(interaction: discord.Interaction, skin: str):
     
     set_val, voted_val, demand = row
 
-    # Fetch both set_val and voted_val history for graph rendering
     c.execute("SELECT date, set_val, voted_val FROM history WHERE guild_id = ? AND name = ? ORDER BY date ASC", (eff_id, resolved_skin))
     history_rows = c.fetchall()
 
@@ -1211,17 +1230,150 @@ async def tradesettings(interaction: discord.Interaction, allow: bool):
 async def tradeblock(interaction: discord.Interaction, user: discord.Member):
     await interaction.response.send_message("✅ User blocked from trading.", ephemeral=True)
 
-@bot.tree.command(name="trade", description="Open trade")
+@bot.tree.command(name="trade", description="Open a private trade negotiation channel with another user")
 async def trade(interaction: discord.Interaction, user: discord.Member):
-    await interaction.response.send_message("✅ Trade channel opened.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+    if user.bot or user.id == interaction.user.id:
+        await interaction.response.send_message("❌ You cannot open a trade with yourself or a bot.", ephemeral=True)
+        return
 
-@bot.tree.command(name="addoffer", description="Add offer")
+    c.execute("SELECT allow_trades FROM trade_user_settings WHERE user_id = ?", (user.id,))
+    setting = c.fetchone()
+    if setting and setting[0] == 0:
+        await interaction.response.send_message(f"❌ **{user.display_name}** currently has trade requests disabled.", ephemeral=True)
+        return
+
+    c.execute("SELECT 1 FROM trade_blocks WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)",
+              (user.id, interaction.user.id, interaction.user.id, user.id))
+    if c.fetchone():
+        await interaction.response.send_message("❌ Cannot open a trade because one of the users has blocked the other.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    overwrites = {
+        interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        interaction.guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, embed_links=True),
+        interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+        user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+    }
+
+    safe_u1 = re.sub(r'[^a-zA-Z0-9]', '', interaction.user.name.lower())[:12] or "user1"
+    safe_u2 = re.sub(r'[^a-zA-Z0-9]', '', user.name.lower())[:12] or "user2"
+    channel_name = f"trade-{safe_u1}-{safe_u2}"
+
+    try:
+        trade_channel = await interaction.guild.create_text_channel(
+            name=channel_name,
+            overwrites=overwrites,
+            reason=f"Trade ticket between {interaction.user} and {user}"
+        )
+        if not trade_channel:
+            await interaction.followup.send("❌ Trade command failed.", ephemeral=True)
+            return
+
+        embed = build_trade_offer_embed(interaction.guild, interaction.user.id, user.id, [], [])
+        view = TradeTicketView(creator_id=interaction.user.id, target_id=user.id)
+        calc_msg = await trade_channel.send(
+            content=f"🤝 {interaction.user.mention} & {user.mention} — Private trade room opened!",
+            embed=embed,
+            view=view
+        )
+
+        c.execute(
+            "REPLACE INTO active_trades (channel_id, message_id, user1_id, user2_id, user1_offers, user2_offers) VALUES (?, ?, ?, ?, ?, ?)",
+            (trade_channel.id, calc_msg.id, interaction.user.id, user.id, "[]", "[]")
+        )
+        conn.commit()
+
+        await interaction.followup.send(f"✅ Trade channel created: {trade_channel.mention}", ephemeral=True)
+    except Exception as e:
+        print(f"[TRADE ERROR] Failed to create trade channel in {interaction.guild.name}: {e}")
+        await interaction.followup.send("❌ Trade command failed.", ephemeral=True)
+
+@bot.tree.command(name="addoffer", description="Add a skin to your side of the active trade")
 async def addoffer(interaction: discord.Interaction, skin: str):
-    await interaction.response.send_message("✅ Offer added.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+    c.execute("SELECT message_id, user1_id, user2_id, user1_offers, user2_offers FROM active_trades WHERE channel_id = ?", (interaction.channel.id,))
+    row = c.fetchone()
+    if not row:
+        await interaction.response.send_message("❌ This command can only be used inside an active `/trade` channel.", ephemeral=True)
+        return
 
-@bot.tree.command(name="removeoffer", description="Remove offer")
+    message_id, u1_id, u2_id, u1_json, u2_json = row
+    if interaction.user.id not in (u1_id, u2_id):
+        await interaction.response.send_message("❌ You are not a participant in this trade.", ephemeral=True)
+        return
+
+    resolved_skin, ambiguous = resolve_skin(interaction.guild.id, skin)
+    if ambiguous:
+        await interaction.response.send_message(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous)}?", ephemeral=True)
+        return
+
+    eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+    c.execute("SELECT 1 FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
+    if not c.fetchone():
+        await interaction.response.send_message(f"❌ Skin **{skin}** was not found in the value list.", ephemeral=True)
+        return
+
+    u1_offers = json.loads(u1_json)
+    u2_offers = json.loads(u2_json)
+
+    if interaction.user.id == u1_id:
+        u1_offers.append(resolved_skin)
+    else:
+        u2_offers.append(resolved_skin)
+
+    c.execute("UPDATE active_trades SET user1_offers = ?, user2_offers = ? WHERE channel_id = ?",
+              (json.dumps(u1_offers), json.dumps(u2_offers), interaction.channel.id))
+    conn.commit()
+
+    embed = build_trade_offer_embed(interaction.guild, u1_id, u2_id, u1_offers, u2_offers)
+    try:
+        msg = await interaction.channel.fetch_message(message_id)
+        await msg.edit(embed=embed)
+    except Exception:
+        pass
+    await interaction.response.send_message(f"✅ Added **{resolved_skin.title()}** to your offer.", ephemeral=True)
+
+@bot.tree.command(name="removeoffer", description="Remove a skin from your side of the active trade")
 async def removeoffer(interaction: discord.Interaction, skin: str):
-    await interaction.response.send_message("✅ Offer removed.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+    c.execute("SELECT message_id, user1_id, user2_id, user1_offers, user2_offers FROM active_trades WHERE channel_id = ?", (interaction.channel.id,))
+    row = c.fetchone()
+    if not row:
+        await interaction.response.send_message("❌ This command can only be used inside an active `/trade` channel.", ephemeral=True)
+        return
+
+    message_id, u1_id, u2_id, u1_json, u2_json = row
+    if interaction.user.id not in (u1_id, u2_id):
+        await interaction.response.send_message("❌ You are not a participant in this trade.", ephemeral=True)
+        return
+
+    resolved_skin, _ = resolve_skin(interaction.guild.id, skin)
+    u1_offers = json.loads(u1_json)
+    u2_offers = json.loads(u2_json)
+
+    target_list = u1_offers if interaction.user.id == u1_id else u2_offers
+    if resolved_skin not in target_list:
+        await interaction.response.send_message(f"❌ **{resolved_skin.title()}** is not in your current offer.", ephemeral=True)
+        return
+
+    target_list.remove(resolved_skin)
+    c.execute("UPDATE active_trades SET user1_offers = ?, user2_offers = ? WHERE channel_id = ?",
+              (json.dumps(u1_offers), json.dumps(u2_offers), interaction.channel.id))
+    conn.commit()
+
+    embed = build_trade_offer_embed(interaction.guild, u1_id, u2_id, u1_offers, u2_offers)
+    try:
+        msg = await interaction.channel.fetch_message(message_id)
+        await msg.edit(embed=embed)
+    except Exception:
+        pass
+    await interaction.response.send_message(f"🗑️ Removed **{resolved_skin.title()}** from your offer.", ephemeral=True)
 
 @bot.tree.command(name="lfcreate", description="Create LF listing")
 async def lfcreate(interaction: discord.Interaction, have: str, looking: str, duration_minutes: int, extra_info: str = "None"):
