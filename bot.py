@@ -39,6 +39,7 @@ class ValUBot(commands.Bot):
         self.add_view(LFBoardView(listings=[], guild_id=0))
         self.add_view(SingleSkinVoteView(skin_name="", direction="", ends_at=datetime.datetime.now()))
         self.add_view(CompareSkinVoteView(skin1="", skin2="", ends_at=datetime.datetime.now()))
+        self.add_view(ReferenceMessageView())
 
 bot = ValUBot()
 
@@ -295,66 +296,68 @@ def update_skin_value_delta(guild_id: int, skin_name: str, delta: float):
     c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)", (eff_id, skin_name, set_val, new_voted, today))
     conn.commit()
 
-# --- REFERENCE CHANNEL PARSER & SCANNER ---
-def parse_skin_message(content: str, embeds: list) -> tuple[str | None, float | None, str | None, str | None, int]:
+# --- REFERENCE CHANNEL PARSER & SCANNER (BULK SUPPORT) ---
+def parse_bulk_skin_messages(content: str, embeds: list) -> list[tuple[str, float, str, str]]:
     text_to_parse = content
     if not text_to_parse and embeds:
         emb = embeds[0]
         text_to_parse = f"{emb.title or ''}\n{emb.description or ''}\n" + "\n".join([f"{f.name}: {f.value}" for f in emb.fields])
 
     if not text_to_parse:
-        return None, None, None, None, 0
+        return []
 
     lines = [line.strip() for line in text_to_parse.split('\n') if line.strip()]
-    skin_name, val, demand, tier = None, None, None, None
-    found_count = 0
+    parsed_skins = []
 
-    for line in lines:
-        lower_line = line.lower()
-        if lower_line.startswith("skin:") or lower_line.startswith("item:") or lower_line.startswith("name:"):
-            skin_name = line.split(":", 1)[1].strip().lower()
-            if skin_name:
-                found_count += 1
-        elif lower_line.startswith("value:") or lower_line.startswith("set value:"):
-            try:
-                val = float(line.split(":", 1)[1].strip().replace(",", ""))
-                found_count += 1
-            except ValueError:
-                pass
-        elif lower_line.startswith("demand:"):
-            demand = line.split(":", 1)[1].strip()
-            if demand:
-                found_count += 1
-        elif lower_line.startswith("tier:") or lower_line.startswith("category:") or lower_line.startswith("cat:"):
-            tier = line.split(":", 1)[1].strip()
-            if tier:
-                found_count += 1
+    has_labels = any(
+        l.lower().startswith("skin:") or l.lower().startswith("item:") or l.lower().startswith("name:") or
+        l.lower().startswith("value:") or l.lower().startswith("set value:") or
+        l.lower().startswith("demand:") or
+        l.lower().startswith("tier:") or l.lower().startswith("category:") or l.lower().startswith("cat:")
+        for l in lines
+    )
 
-    if found_count == 0 and len(lines) >= 1:
-        if len(lines) >= 2:
-            try:
-                val = float(lines[1].replace(",", ""))
-                skin_name = lines[0].lower()
-                found_count = 2
-                if len(lines) >= 3:
-                    demand = lines[2]
-                    found_count = 3
-                if len(lines) >= 4:
-                    tier = lines[3]
-                    found_count = 4
-            except ValueError:
-                return None, None, None, None, 0
-        else:
-            return None, None, None, None, 0
+    if has_labels:
+        current_skin, current_val, current_demand, current_tier = None, None, None, None
+        for line in lines:
+            lower_line = line.lower()
+            if lower_line.startswith("skin:") or lower_line.startswith("item:") or lower_line.startswith("name:"):
+                if current_skin and current_val is not None:
+                    parsed_skins.append((current_skin, current_val, current_demand or "8/8", current_tier or "Uncategorized"))
+                    current_skin, current_val, current_demand, current_tier = None, None, None, None
+                current_skin = line.split(":", 1)[1].strip().lower()
+            elif lower_line.startswith("value:") or lower_line.startswith("set value:"):
+                try:
+                    current_val = float(line.split(":", 1)[1].strip().replace(",", ""))
+                except ValueError:
+                    pass
+            elif lower_line.startswith("demand:"):
+                current_demand = line.split(":", 1)[1].strip()
+            elif lower_line.startswith("tier:") or lower_line.startswith("category:") or lower_line.startswith("cat:"):
+                current_tier = line.split(":", 1)[1].strip()
 
-    if found_count >= 4 and skin_name and val is not None:
-        return skin_name, val, demand or "8/8", tier or "Uncategorized", 4
-    elif found_count > 0:
-        return skin_name, val, demand, tier, found_count
-    return None, None, None, None, 0
+        if current_skin and current_val is not None:
+            parsed_skins.append((current_skin, current_val, current_demand or "8/8", current_tier or "Uncategorized"))
+    else:
+        i = 0
+        while i < len(lines):
+            if i + 1 < len(lines):
+                skin_name = lines[i].lower()
+                try:
+                    val = float(lines[i+1].replace(",", ""))
+                    demand = lines[i+2] if i + 2 < len(lines) else "8/8"
+                    tier = lines[i+3] if i + 3 < len(lines) else "Uncategorized"
+                    parsed_skins.append((skin_name, val, demand, tier))
+                    i += 4
+                except ValueError:
+                    i += 1
+            else:
+                break
 
-async def apply_reference_reaction(message: discord.Message, score: int):
-    target_emoji = "✅" if score == 4 else ("❗" if score > 0 else "❌")
+    return parsed_skins
+
+async def apply_reference_reaction(message: discord.Message, valid_count: int):
+    target_emoji = "✅" if valid_count > 0 else "❌"
     try:
         for reaction in message.reactions:
             if reaction.me and str(reaction.emoji) != target_emoji:
@@ -372,26 +375,32 @@ async def scan_reference_channel(guild: discord.Guild, channel: discord.TextChan
 
     async for message in channel.history(limit=500):
         if message.author.bot and message.author.id == bot.user.id:
-            continue
+            # Check if bot message has ReferenceMessageView, ensure buttons are attached
+            if not message.components:
+                try:
+                    await message.edit(view=ReferenceMessageView())
+                except Exception:
+                    pass
         
-        skin_name, val, demand, tier, score = parse_skin_message(message.content, message.embeds)
-        await apply_reference_reaction(message, score)
+        extracted_skins = parse_bulk_skin_messages(message.content, message.embeds)
+        await apply_reference_reaction(message, len(extracted_skins))
 
-        if score == 4 and skin_name and val is not None:
-            scanned_skins.add(skin_name)
-            c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-            existing = c.fetchone()
-            voted_val = existing[0] if existing else val
-            
-            today = datetime.date.today().strftime("%Y-%m-%d")
-            c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
-                      (eff_id, skin_name, val, voted_val, demand, tier))
-            c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
-                      (eff_id, skin_name, val, voted_val, today))
-            if existing:
-                count_updated += 1
-            else:
-                count_added += 1
+        for skin_name, val, demand, tier in extracted_skins:
+            if skin_name and val is not None:
+                scanned_skins.add(skin_name)
+                c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+                existing = c.fetchone()
+                voted_val = existing[0] if existing else val
+                
+                today = datetime.date.today().strftime("%Y-%m-%d")
+                c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
+                          (eff_id, skin_name, val, voted_val, demand, tier))
+                c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
+                          (eff_id, skin_name, val, voted_val, today))
+                if existing:
+                    count_updated += 1
+                else:
+                    count_added += 1
 
     c.execute("SELECT name FROM skins WHERE guild_id = ?", (eff_id,))
     db_skins = [row[0] for row in c.fetchall()]
@@ -405,6 +414,97 @@ async def scan_reference_channel(guild: discord.Guild, channel: discord.TextChan
     conn.commit()
     return count_added, count_updated, len(orphaned_skins)
 
+# --- INTERACTIVE REFERENCE MESSAGE VIEW & MODAL ---
+class ReferenceEditModal(discord.ui.Modal, title="Edit Reference Skin Entry"):
+    content_input = discord.ui.TextInput(
+        label="Skin Data (Standard Format)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Skin\nValue\nDemand\nTier",
+        required=True,
+        max_length=2000
+    )
+
+    def __init__(self, message: discord.Message):
+        super().__init__()
+        self.message = message
+        self.content_input.default = message.content
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await check_license_predicate(interaction):
+            return
+        if not has_bot_permission(interaction.guild, interaction.user, "ValueEdits") and interaction.user.id != interaction.guild.owner_id:
+            await interaction.response.send_message("❌ You lack permission to edit reference entries.", ephemeral=True)
+            return
+
+        new_content = self.content_input.value
+        extracted_skins = parse_bulk_skin_messages(new_content, [])
+        if not extracted_skins:
+            await interaction.response.send_message("❌ Invalid format! Could not parse any skins from your input.", ephemeral=True)
+            return
+
+        eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+
+        old_skins = parse_bulk_skin_messages(self.message.content, self.message.embeds)
+        for skin_name, _, _, _ in old_skins:
+            c.execute("DELETE FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+            c.execute("DELETE FROM history WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        for skin_name, val, demand, tier in extracted_skins:
+            c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+            existing = c.fetchone()
+            voted_val = existing[0] if existing else val
+            c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
+                      (eff_id, skin_name, val, voted_val, demand, tier))
+            c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
+                      (eff_id, skin_name, val, voted_val, today))
+        conn.commit()
+
+        formatted_lines = []
+        for skin_name, val, demand, tier in extracted_skins:
+            formatted_lines.extend([skin_name.title(), str(val), demand, tier])
+        new_text = "\n".join(formatted_lines)
+
+        try:
+            await self.message.edit(content=new_text, view=self.message.view)
+        except Exception:
+            pass
+
+        await update_valuelist_board(interaction.guild)
+        await interaction.response.send_message("✅ Reference entry updated successfully!", ephemeral=True)
+
+class ReferenceMessageView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="✏️ Edit", style=discord.ButtonStyle.primary, custom_id="ref_edit_btn")
+    async def edit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ReferenceEditModal(interaction.message))
+
+    @discord.ui.button(label="🗑️ Delete", style=discord.ButtonStyle.red, custom_id="ref_delete_btn")
+    async def delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await check_license_predicate(interaction):
+            return
+        if not has_bot_permission(interaction.guild, interaction.user, "ValueEdits") and interaction.user.id != interaction.guild.owner_id:
+            await interaction.response.send_message("❌ You lack permission to delete reference entries.", ephemeral=True)
+            return
+
+        extracted_skins = parse_bulk_skin_messages(interaction.message.content, interaction.message.embeds)
+        eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+        
+        for skin_name, _, _, _ in extracted_skins:
+            c.execute("DELETE FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+            c.execute("DELETE FROM history WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+        conn.commit()
+
+        try:
+            await interaction.message.delete()
+        except Exception:
+            pass
+
+        await update_valuelist_board(interaction.guild)
+        await interaction.response.send_message("🗑️ Reference entry deleted and skins removed.", ephemeral=True)
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
@@ -415,20 +515,34 @@ async def on_message(message: discord.Message):
     row = c.fetchone()
     if row and row[0] == message.channel.id:
         if is_guild_licensed(message.guild.id):
-            skin_name, val, demand, tier, score = parse_skin_message(message.content, message.embeds)
-            await apply_reference_reaction(message, score)
-            if score == 4 and skin_name and val is not None:
+            extracted_skins = parse_bulk_skin_messages(message.content, message.embeds)
+            await apply_reference_reaction(message, len(extracted_skins))
+            if extracted_skins:
                 eff_id = get_effective_guild_id(message.guild.id, "ValueList")
-                c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-                existing = c.fetchone()
-                voted_val = existing[0] if existing else val
-                today = datetime.date.today().strftime("%Y-%m-%d")
-                c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
-                          (eff_id, skin_name, val, voted_val, demand, tier))
-                c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
-                          (eff_id, skin_name, val, voted_val, today))
+                for skin_name, val, demand, tier in extracted_skins:
+                    if skin_name and val is not None:
+                        c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+                        existing = c.fetchone()
+                        voted_val = existing[0] if existing else val
+                        today = datetime.date.today().strftime("%Y-%m-%d")
+                        c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
+                                  (eff_id, skin_name, val, voted_val, demand, tier))
+                        c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
+                                  (eff_id, skin_name, val, voted_val, today))
                 conn.commit()
                 await update_valuelist_board(message.guild)
+
+                formatted_lines = []
+                for skin_name, val, demand, tier in extracted_skins:
+                    formatted_lines.extend([skin_name.title(), str(val), demand, tier])
+                bot_message_text = "\n".join(formatted_lines)
+
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+
+                await message.channel.send(content=bot_message_text, view=ReferenceMessageView())
 
     await bot.process_commands(message)
 
@@ -1017,9 +1131,9 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Fixed `/valuelistchannelset`, `/lfchannelset`, `/wflchannelset`, `/pollchannelset`, `/setvoterole`, `/tsubchannelsetpub`, and `/tsubchannelsetpriv` to save settings and post boards/embeds properly.\n"
-            "• Fixed `/wfl`, `/lfcreate`, `/lfsearch`, `/lfremove`, `/tradesubmit`, `/votecreate`, and `/comparevotecreate` to post live embeds.\n"
-            "• Fixed `/trade` and `/clearvotevalue`."
+            "• Added interactive **Edit** (Modal) and **Delete** buttons to reference channel entries.\n"
+            "• Bot now automatically replaces user reference posts with its own standardized, parseable format.\n"
+            "• Supported bulk sequential skin entries (4 lines per skin)."
         ),
         color=discord.Color.green()
     )
