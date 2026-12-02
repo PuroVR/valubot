@@ -1063,10 +1063,18 @@ async def lfchannelset(interaction: discord.Interaction, channel: discord.TextCh
     if not await check_access_predicate(interaction, "ChannelSet"): return
     await interaction.response.send_message(f"✅ LF channel set to {channel.mention}.", ephemeral=True)
 
-@bot.tree.command(name="valuelistchannelset", description="Set value list channel")
+@bot.tree.command(name="valuelistchannelset", description="Set the channel where the live value list board will be posted")
 async def valuelistchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"): return
-    await interaction.response.send_message(f"✅ Value list channel set to {channel.mention}.", ephemeral=True)
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute(
+        "REPLACE INTO valuelist_settings (guild_id, channel_id, message_id) VALUES (?, ?, NULL)",
+        (interaction.guild.id, channel.id)
+    )
+    conn.commit()
+    await interaction.response.defer(ephemeral=True)
+    await update_valuelist_board(interaction.guild)
+    await interaction.followup.send(f"✅ Value list channel set to {channel.mention} and board posted!", ephemeral=True)
 
 @bot.tree.command(name="valuereference", description="Set reference channel")
 async def valuereference(interaction: discord.Interaction, channel: discord.TextChannel):
