@@ -961,6 +961,7 @@ async def help_cmd(interaction: discord.Interaction):
             "`/value [skin]` — Check a skin's values, demand, and history graph.\n"
             "`/vupdate` — Scan reference channel to sync values and prune unlisted items (`ValueEdits`).\n"
             "`/valuereference` — Set the reference channel (`ValueEdits`).\n"
+            "`/valuelistchannelset` — Set the live value list board channel (`ChannelSet`).\n"
             "`/aliasadd` — Add a custom alias for a skin."
         ),
         inline=False
@@ -970,6 +971,8 @@ async def help_cmd(interaction: discord.Interaction):
         value=(
             "`/trade [user]` — Open a private negotiation ticket channel.\n"
             "`/addoffer` / `/removeoffer` — Manage items in your trade offer.\n"
+            "`/wfl` — Post a Win/Fair/Lose poll in the WFL channel.\n"
+            "`/tradesubmit` — Submit a completed trade for review.\n"
             "`/lfcreate` / `/lfsearch` / `/lfremove` — Manage Looking For listings and boards."
         ),
         inline=False
@@ -1013,7 +1016,11 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         return
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
-        description="• Fixed `/trade` to successfully instantiate private negotiation channels with error logging ([❌] Trade command failed).\n• Fixed `/clearvotevalue` to properly reset voted values.",
+        description=(
+            "• Fixed `/valuelistchannelset`, `/lfchannelset`, `/wflchannelset`, `/pollchannelset`, `/setvoterole`, `/tsubchannelsetpub`, and `/tsubchannelsetpriv` to save settings and post boards/embeds properly.\n"
+            "• Fixed `/wfl`, `/lfcreate`, `/lfsearch`, `/lfremove`, `/tradesubmit`, `/votecreate`, and `/comparevotecreate` to post live embeds.\n"
+            "• Fixed `/trade` and `/clearvotevalue`."
+        ),
         color=discord.Color.green()
     )
     await channel.send(embed=embed)
@@ -1030,47 +1037,73 @@ async def say_cmd(interaction: discord.Interaction, message: str, channel: disco
     except discord.Forbidden:
         await interaction.response.send_message("❌ Bot lacks permission to send messages in that channel.", ephemeral=True)
 
-# --- REMAINING COMMANDS ---
+# --- CHANNEL & ROLE CONFIGURATION COMMANDS ---
 @bot.tree.command(name="blacklistroleset", description="Set blacklist role")
 async def blacklistroleset(interaction: discord.Interaction, role: discord.Role):
-    if not await check_access_predicate(interaction, "Blacklist"): return
+    if not await check_access_predicate(interaction, "Blacklist"):
+        return
     c.execute("REPLACE INTO blacklist_role_settings (guild_id, role_id) VALUES (?, ?)", (interaction.guild.id, role.id))
     conn.commit()
     await interaction.response.send_message(f"✅ Blacklist role set to {role.mention}.", ephemeral=True)
 
 @bot.tree.command(name="blacklist", description="Blacklist a user")
 async def blacklist(interaction: discord.Interaction, user: discord.Member):
-    if not await check_access_predicate(interaction, "Blacklist"): return
-    await interaction.response.send_message(f"✅ Blacklisted {user.mention}.", ephemeral=True)
+    if not await check_access_predicate(interaction, "Blacklist"):
+        return
+    c.execute("SELECT role_id FROM blacklist_role_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        await interaction.response.send_message("❌ No blacklist role configured! Run `/blacklistroleset` first.", ephemeral=True)
+        return
+    role = interaction.guild.get_role(row[0])
+    if not role:
+        await interaction.response.send_message("❌ Configured blacklist role no longer exists.", ephemeral=True)
+        return
+    try:
+        await user.add_roles(role, reason=f"Blacklisted by {interaction.user}")
+        await interaction.response.send_message(f"✅ Blacklisted {user.mention}.", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Failed to assign blacklist role: `{e}`", ephemeral=True)
 
-@bot.tree.command(name="pollchannelset", description="Set poll channel")
+@bot.tree.command(name="pollchannelset", description="Set the channel where value and comparison polls will be posted")
 async def pollchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"): return
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("REPLACE INTO poll_settings (guild_id, poll_channel_id) VALUES (?, ?)", (interaction.guild.id, channel.id))
+    conn.commit()
     await interaction.response.send_message(f"✅ Poll channel set to {channel.mention}.", ephemeral=True)
 
-@bot.tree.command(name="setvoterole", description="Set vote role")
+@bot.tree.command(name="setvoterole", description="Set the required role allowed to vote on polls and trade submissions")
 async def setvoterole(interaction: discord.Interaction, role: discord.Role):
-    if not await check_access_predicate(interaction, "ChannelSet"): return
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("REPLACE INTO vote_role_settings (guild_id, role_id) VALUES (?, ?)", (interaction.guild.id, role.id))
+    conn.commit()
     await interaction.response.send_message(f"✅ Vote role set to {role.mention}.", ephemeral=True)
 
-@bot.tree.command(name="wflchannelset", description="Set WFL channel")
+@bot.tree.command(name="wflchannelset", description="Set the channel where W/F/L polls will be posted")
 async def wflchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"): return
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("REPLACE INTO wfl_settings (guild_id, wfl_channel_id) VALUES (?, ?)", (interaction.guild.id, channel.id))
+    conn.commit()
     await interaction.response.send_message(f"✅ WFL channel set to {channel.mention}.", ephemeral=True)
 
-@bot.tree.command(name="lfchannelset", description="Set LF channel")
+@bot.tree.command(name="lfchannelset", description="Set the channel where the live Looking For (L/F) board will be posted")
 async def lfchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"): return
-    await interaction.response.send_message(f"✅ LF channel set to {channel.mention}.", ephemeral=True)
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("REPLACE INTO lf_settings (guild_id, lf_channel_id, message_id) VALUES (?, ?, NULL)", (interaction.guild.id, channel.id))
+    conn.commit()
+    await interaction.response.defer(ephemeral=True)
+    await update_lf_board(interaction.guild)
+    await interaction.followup.send(f"✅ LF channel set to {channel.mention} and board posted!", ephemeral=True)
 
 @bot.tree.command(name="valuelistchannelset", description="Set the channel where the live value list board will be posted")
 async def valuelistchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await check_access_predicate(interaction, "ChannelSet"):
         return
-    c.execute(
-        "REPLACE INTO valuelist_settings (guild_id, channel_id, message_id) VALUES (?, ?, NULL)",
-        (interaction.guild.id, channel.id)
-    )
+    c.execute("REPLACE INTO valuelist_settings (guild_id, channel_id, message_id) VALUES (?, ?, NULL)", (interaction.guild.id, channel.id))
     conn.commit()
     await interaction.response.defer(ephemeral=True)
     await update_valuelist_board(interaction.guild)
@@ -1078,7 +1111,8 @@ async def valuelistchannelset(interaction: discord.Interaction, channel: discord
 
 @bot.tree.command(name="valuereference", description="Set reference channel")
 async def valuereference(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ValueEdits"): return
+    if not await check_access_predicate(interaction, "ValueEdits"):
+        return
     c.execute("REPLACE INTO valuereference_settings (guild_id, channel_id) VALUES (?, ?)", (interaction.guild.id, channel.id))
     conn.commit()
     await interaction.response.send_message(f"✅ Reference channel set to {channel.mention}.", ephemeral=True)
@@ -1098,36 +1132,167 @@ async def vupdate_cmd(interaction: discord.Interaction):
     await update_valuelist_board(interaction.guild)
     await interaction.followup.send(f"✅ `/vupdate` complete! Added: {added}, Updated: {updated}, Pruned: {pruned}", ephemeral=True)
 
-@bot.tree.command(name="tsubchannelsetpub", description="Set public tsub channel")
+@bot.tree.command(name="tsubchannelsetpub", description="Set the public channel for community trade submission voting")
 async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"): return
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("SELECT priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    priv_id = row[0] if row else None
+    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, channel.id, priv_id))
+    conn.commit()
     await interaction.response.send_message(f"✅ Public trade voting channel set to {channel.mention}.", ephemeral=True)
 
-@bot.tree.command(name="tsubchannelsetpriv", description="Set private tsub channel")
+@bot.tree.command(name="tsubchannelsetpriv", description="Set the private staff review channel for trade submissions")
 async def tsubchannelsetpriv(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"): return
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("SELECT pub_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    pub_id = row[0] if row else None
+    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, pub_id, channel.id))
+    conn.commit()
     await interaction.response.send_message(f"✅ Private review channel set to {channel.mention}.", ephemeral=True)
 
 @bot.tree.command(name="tradeimpactroleadd", description="Add trade impact role")
 async def tradeimpactroleadd(interaction: discord.Interaction, role: discord.Role, percentage: float):
-    if not await check_access_predicate(interaction, "ChannelSet"): return
-    await interaction.response.send_message(f"✅ Role impact added.", ephemeral=True)
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("REPLACE INTO role_impacts (guild_id, role_id, impact_value) VALUES (?, ?, ?)", (interaction.guild.id, role.id, percentage))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Set vote impact for {role.mention} to `{percentage}`.", ephemeral=True)
 
 @bot.tree.command(name="tradeimpactroleview", description="View trade impact roles")
 async def tradeimpactroleview(interaction: discord.Interaction):
-    await interaction.response.send_message("ℹ️ Impact roles view.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (interaction.guild.id,))
+    rows = c.fetchall()
+    if not rows:
+        await interaction.response.send_message("ℹ️ No custom vote impact roles configured.", ephemeral=True)
+        return
+    lines = []
+    for r_id, val in rows:
+        r_obj = interaction.guild.get_role(r_id)
+        lines.append(f"• {r_obj.mention if r_obj else r_id}: `{val}`")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-@bot.tree.command(name="votecreate", description="Create vote")
-async def votecreate(interaction: discord.Interaction, skin: str, rise_or_fall: str = None):
-    await interaction.response.send_message("✅ Vote created.", ephemeral=True)
+# --- POLL & VALUE COMMANDS ---
+@bot.tree.command(name="votecreate", description="Create a rise/fall value poll for a skin")
+@app_commands.choices(direction=[
+    app_commands.Choice(name="Rise", value="Rise"),
+    app_commands.Choice(name="Fall", value="Fall")
+])
+async def votecreate(interaction: discord.Interaction, skin: str, direction: str, duration_hours: int = 24):
+    if not await check_access_predicate(interaction, "ValueEdits"):
+        return
 
-@bot.tree.command(name="comparevotecreate", description="Create comparison vote")
-async def comparevotecreate(interaction: discord.Interaction, skin1: str, skin2: str):
-    await interaction.response.send_message("✅ Comparison vote created.", ephemeral=True)
+    eff_poll_guild = get_effective_guild_id(interaction.guild.id, "ValuePolls")
+    c.execute("SELECT poll_channel_id FROM poll_settings WHERE guild_id = ?", (eff_poll_guild,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        await interaction.response.send_message("❌ No poll channel set! Run `/pollchannelset` first.", ephemeral=True)
+        return
+
+    poll_channel = bot.get_channel(row[0])
+    if not poll_channel:
+        await interaction.response.send_message("❌ Configured poll channel could not be found.", ephemeral=True)
+        return
+
+    resolved_skin, ambiguous = resolve_skin(interaction.guild.id, skin)
+    if ambiguous:
+        await interaction.response.send_message(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous)}?", ephemeral=True)
+        return
+
+    eff_val_guild = get_effective_guild_id(interaction.guild.id, "ValueList")
+    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, resolved_skin))
+    skin_row = c.fetchone()
+    if not skin_row:
+        await interaction.response.send_message(f"❌ Skin **{skin}** not found in the value list.", ephemeral=True)
+        return
+
+    set_val, voted_val, demand = skin_row
+    ends_at = datetime.datetime.now() + datetime.timedelta(hours=max(1, duration_hours))
+
+    embed = discord.Embed(
+        title=f"🗳️ Value Poll: Should {resolved_skin.title()} {direction}?",
+        description=(
+            f"🛡️ **Set Value:** `{set_val}`\n"
+            f"🗳️ **Current Voted Value:** `{voted_val}`\n"
+            f"📊 **Demand:** `{demand}`\n\n"
+            f"⏰ **Ends:** <t:{int(ends_at.timestamp())}:R>"
+        ),
+        color=discord.Color.green() if direction == "Rise" else discord.Color.red()
+    )
+    view = SingleSkinVoteView(skin_name=resolved_skin, direction=direction, ends_at=ends_at)
+
+    try:
+        await poll_channel.send(embed=embed, view=view)
+        await interaction.response.send_message(f"✅ Value poll posted in {poll_channel.mention}.", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Failed to post poll in {poll_channel.mention}: `{e}`", ephemeral=True)
+
+@bot.tree.command(name="comparevotecreate", description="Create a comparison poll between two skins")
+async def comparevotecreate(interaction: discord.Interaction, skin1: str, skin2: str, duration_hours: int = 24):
+    if not await check_access_predicate(interaction, "ValueEdits"):
+        return
+
+    eff_poll_guild = get_effective_guild_id(interaction.guild.id, "ValuePolls")
+    c.execute("SELECT poll_channel_id FROM poll_settings WHERE guild_id = ?", (eff_poll_guild,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        await interaction.response.send_message("❌ No poll channel set! Run `/pollchannelset` first.", ephemeral=True)
+        return
+
+    poll_channel = bot.get_channel(row[0])
+    if not poll_channel:
+        await interaction.response.send_message("❌ Configured poll channel could not be found.", ephemeral=True)
+        return
+
+    res1, amb1 = resolve_skin(interaction.guild.id, skin1)
+    res2, amb2 = resolve_skin(interaction.guild.id, skin2)
+    if amb1 or amb2:
+        await interaction.response.send_message("❌ One of your skin names was ambiguous. Please be more specific.", ephemeral=True)
+        return
+
+    eff_val_guild = get_effective_guild_id(interaction.guild.id, "ValueList")
+    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, res1))
+    s1_row = c.fetchone()
+    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, res2))
+    s2_row = c.fetchone()
+    if not s1_row or not s2_row:
+        await interaction.response.send_message("❌ One or both skins were not found in the value list.", ephemeral=True)
+        return
+
+    ends_at = datetime.datetime.now() + datetime.timedelta(hours=max(1, duration_hours))
+    embed = discord.Embed(
+        title=f"⚖️ Comparison Poll: {res1.title()} vs {res2.title()}",
+        description=f"Vote on which skin holds higher value right now.\n⏰ **Ends:** <t:{int(ends_at.timestamp())}:R>",
+        color=discord.Color.blurple()
+    )
+    embed.add_field(name=res1.title(), value=f"Set: `{s1_row[0]}` | Voted: `{s1_row[1]}` | Demand: `{s1_row[2]}`", inline=True)
+    embed.add_field(name=res2.title(), value=f"Set: `{s2_row[0]}` | Voted: `{s2_row[1]}` | Demand: `{s2_row[2]}`", inline=True)
+
+    view = CompareSkinVoteView(skin1=res1, skin2=res2, ends_at=ends_at)
+    try:
+        await poll_channel.send(embed=embed, view=view)
+        await interaction.response.send_message(f"✅ Comparison poll posted in {poll_channel.mention}.", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Failed to post comparison poll: `{e}`", ephemeral=True)
 
 @bot.tree.command(name="resend", description="Resend bot message")
 async def resend(interaction: discord.Interaction, messageid: str):
-    await interaction.response.send_message("✅ Message resent.", ephemeral=True)
+    if not await check_access_predicate(interaction, "Resend"):
+        return
+    if not messageid.strip().isdigit():
+        await interaction.response.send_message("❌ Invalid message ID.", ephemeral=True)
+        return
+    try:
+        old_msg = await interaction.channel.fetch_message(int(messageid.strip()))
+        await interaction.channel.send(content=old_msg.content or None, embeds=old_msg.embeds)
+        await interaction.response.send_message("✅ Message resent.", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Failed to resend message: `{e}`", ephemeral=True)
 
 @bot.tree.command(name="clearvotevalue", description="Reset a skin's voted value back to its set value")
 async def clearvotevalue(interaction: discord.Interaction, skin: str):
@@ -1164,7 +1329,21 @@ async def clearvotevalue(interaction: discord.Interaction, skin: str):
 
 @bot.tree.command(name="aliasadd", description="Add skin alias")
 async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
-    await interaction.response.send_message("✅ Alias added.", ephemeral=True)
+    if not await check_access_predicate(interaction, "AliasAdd"):
+        return
+    eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+    resolved_skin, ambiguous = resolve_skin(interaction.guild.id, skin)
+    if ambiguous:
+        await interaction.response.send_message(f"❌ Ambiguous skin match: {', '.join(ambiguous)}", ephemeral=True)
+        return
+    c.execute("SELECT 1 FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
+    if not c.fetchone():
+        await interaction.response.send_message(f"❌ Skin **{skin}** not found.", ephemeral=True)
+        return
+    clean_alias = alias.lower().strip()
+    c.execute("REPLACE INTO skin_aliases (guild_id, alias, skin_name) VALUES (?, ?, ?)", (eff_id, clean_alias, resolved_skin))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Added alias `{clean_alias}` for **{resolved_skin.title()}**.", ephemeral=True)
 
 @bot.tree.command(name="value", description="Check skin value, demand, and historical graph")
 async def value(interaction: discord.Interaction, skin: str):
@@ -1226,17 +1405,70 @@ async def value(interaction: discord.Interaction, skin: str):
     else:
         await interaction.followup.send(embed=embed)
 
-@bot.tree.command(name="wfl", description="Post WFL poll")
+# --- WFL, TRADING, L/F, & SUBMISSION COMMANDS ---
+@bot.tree.command(name="wfl", description="Post a Win / Fair / Lose (W/F/L) poll")
 async def wfl(interaction: discord.Interaction, my: str, their: str):
-    await interaction.response.send_message("✅ WFL posted.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
 
-@bot.tree.command(name="tradesettings", description="Trade settings")
+    c.execute("SELECT wfl_channel_id FROM wfl_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        await interaction.response.send_message("❌ No WFL channel set! Ask an admin to run `/wflchannelset` first.", ephemeral=True)
+        return
+
+    wfl_channel = interaction.guild.get_channel(row[0])
+    if not wfl_channel:
+        await interaction.response.send_message("❌ Configured WFL channel could not be found.", ephemeral=True)
+        return
+
+    my_list = [resolve_skin(interaction.guild.id, s.strip())[0] for s in my.split(",") if s.strip()]
+    their_list = [resolve_skin(interaction.guild.id, s.strip())[0] for s in their.split(",") if s.strip()]
+
+    my_set, my_voted, my_dem = calculate_offer_stats(interaction.guild.id, my_list)
+    th_set, th_voted, th_dem = calculate_offer_stats(interaction.guild.id, their_list)
+
+    embed = discord.Embed(
+        title="⚖️ Trade W / F / L Poll",
+        description=f"Posted by {interaction.user.mention} — React below with **W**, **F**, or **L**!",
+        color=discord.Color.gold(),
+        timestamp=datetime.datetime.now()
+    )
+    embed.add_field(
+        name="🟢 My Offer",
+        value=f"{my}\n───────────────\n🛡️ Set: `{my_set}` | 🗳️ Voted: `{my_voted}` | 📊 Demand: `{my_dem}`",
+        inline=False
+    )
+    embed.add_field(
+        name="🔵 Their Offer",
+        value=f"{their}\n───────────────\n🛡️ Set: `{th_set}` | 🗳️ Voted: `{th_voted}` | 📊 Demand: `{th_dem}`",
+        inline=False
+    )
+
+    try:
+        msg = await wfl_channel.send(embed=embed)
+        for emoji in ("🇼", "🇫", "🇱"):
+            await msg.add_reaction(emoji)
+        await interaction.response.send_message(f"✅ WFL poll posted in {wfl_channel.mention}!", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Failed to post WFL poll in {wfl_channel.mention}: `{e}`", ephemeral=True)
+
+@bot.tree.command(name="tradesettings", description="Enable or disable incoming trade requests")
 async def tradesettings(interaction: discord.Interaction, allow: bool):
-    await interaction.response.send_message("✅ Trade settings updated.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+    c.execute("REPLACE INTO trade_user_settings (user_id, allow_trades) VALUES (?, ?)", (interaction.user.id, 1 if allow else 0))
+    conn.commit()
+    status_str = "enabled" if allow else "disabled"
+    await interaction.response.send_message(f"✅ Incoming trade requests **{status_str}**.", ephemeral=True)
 
-@bot.tree.command(name="tradeblock", description="Trade block")
+@bot.tree.command(name="tradeblock", description="Block a user from opening trade tickets with you")
 async def tradeblock(interaction: discord.Interaction, user: discord.Member):
-    await interaction.response.send_message("✅ User blocked from trading.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+    c.execute("REPLACE INTO trade_blocks (user_id, blocked_user_id) VALUES (?, ?)", (interaction.user.id, user.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Blocked {user.mention} from opening trades with you.", ephemeral=True)
 
 @bot.tree.command(name="trade", description="Open a private trade negotiation channel with another user")
 async def trade(interaction: discord.Interaction, user: discord.Member):
@@ -1383,20 +1615,114 @@ async def removeoffer(interaction: discord.Interaction, skin: str):
         pass
     await interaction.response.send_message(f"🗑️ Removed **{resolved_skin.title()}** from your offer.", ephemeral=True)
 
-@bot.tree.command(name="lfcreate", description="Create LF listing")
-async def lfcreate(interaction: discord.Interaction, have: str, looking: str, duration_minutes: int, extra_info: str = "None"):
-    await interaction.response.send_message("✅ LF listing created.", ephemeral=True)
+@bot.tree.command(name="lfcreate", description="Create a Looking For (L/F) listing on the server board")
+async def lfcreate(interaction: discord.Interaction, have: str, looking: str, duration_minutes: int = 60, extra_info: str = "None"):
+    if not await check_license_predicate(interaction):
+        return
 
-@bot.tree.command(name="lfsearch", description="Search LF listings")
+    eff_id = get_effective_guild_id(interaction.guild.id, "LFList")
+    c.execute("SELECT lf_channel_id FROM lf_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        await interaction.response.send_message("❌ No L/F channel set! Ask an admin to run `/lfchannelset` first.", ephemeral=True)
+        return
+
+    clamped_mins = max(5, min(1440, duration_minutes))
+    expires_at = (datetime.datetime.now() + datetime.timedelta(minutes=clamped_mins)).isoformat()
+
+    c.execute(
+        "INSERT INTO lf_listings (guild_id, user_id, username, have_text, looking_text, extra_text, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (eff_id, interaction.user.id, interaction.user.display_name, have, looking, extra_info, expires_at)
+    )
+    listing_id = c.lastrowid
+    conn.commit()
+
+    await interaction.response.defer(ephemeral=True)
+    await update_lf_board(interaction.guild)
+    await interaction.followup.send(f"✅ Created L/F listing **#{listing_id}** (expires in {clamped_mins} mins) and updated the board!", ephemeral=True)
+
+@bot.tree.command(name="lfsearch", description="Search active Looking For (L/F) listings")
 async def lfsearch(interaction: discord.Interaction, have: str = None, looking: str = None, id: int = None):
-    await interaction.response.send_message("✅ LF search complete.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+    eff_id = get_effective_guild_id(interaction.guild.id, "LFList")
+    query = "SELECT id, user_id, username, have_text, looking_text, extra_text FROM lf_listings WHERE guild_id = ?"
+    params = [eff_id]
+    if id is not None:
+        query += " AND id = ?"
+        params.append(id)
+    if have:
+        query += " AND LOWER(have_text) LIKE ?"
+        params.append(f"%{have.lower()}%")
+    if looking:
+        query += " AND LOWER(looking_text) LIKE ?"
+        params.append(f"%{looking.lower()}%")
+    c.execute(query, params)
+    results = c.fetchall()
+    view = EphemeralLFView(results, interaction.guild.name)
+    await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
-@bot.tree.command(name="lfremove", description="Remove LF listing")
+@bot.tree.command(name="lfremove", description="Remove one of your Looking For (L/F) listings")
 async def lfremove(interaction: discord.Interaction, listing_id: int):
-    await interaction.response.send_message("✅ LF listing removed.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+    eff_id = get_effective_guild_id(interaction.guild.id, "LFList")
+    c.execute("SELECT user_id FROM lf_listings WHERE guild_id = ? AND id = ?", (eff_id, listing_id))
+    row = c.fetchone()
+    if not row:
+        await interaction.response.send_message(f"❌ Listing **#{listing_id}** not found.", ephemeral=True)
+        return
+    if row[0] != interaction.user.id and not has_bot_permission(interaction.guild, interaction.user, "VoidPosts"):
+        await interaction.response.send_message("❌ You can only delete your own listings.", ephemeral=True)
+        return
+    c.execute("DELETE FROM lf_listings WHERE guild_id = ? AND id = ?", (eff_id, listing_id))
+    conn.commit()
+    await interaction.response.defer(ephemeral=True)
+    await update_lf_board(interaction.guild)
+    await interaction.followup.send(f"🗑️ Removed L/F listing **#{listing_id}**.", ephemeral=True)
 
-@bot.tree.command(name="tradesubmit", description="Submit trade")
+@bot.tree.command(name="tradesubmit", description="Submit a completed trade for review and community value voting")
 async def tradesubmit(interaction: discord.Interaction, proof: discord.Attachment, your_skins: str, their_skins: str, their_user: str, your_user: str = "None", time_completed: str = "None", your_dna_offered: int = 0, their_dna_offered: int = 0):
-    await interaction.response.send_message("✅ Trade submitted.", ephemeral=True)
+    if not await check_license_predicate(interaction):
+        return
+
+    c.execute("SELECT pub_channel_id, priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    if not row or (not row[0] and not row[1]):
+        await interaction.response.send_message("❌ Trade submission channels are not configured! Run `/tsubchannelsetpub` or `/tsubchannelsetpriv` first.", ephemeral=True)
+        return
+
+    pub_channel_id, priv_channel_id = row
+    target_channel = interaction.guild.get_channel(priv_channel_id) or interaction.guild.get_channel(pub_channel_id)
+    if not target_channel:
+        await interaction.response.send_message("❌ Configured trade submission channel could not be found.", ephemeral=True)
+        return
+
+    now_str = datetime.datetime.now().isoformat()
+    c.execute(
+        "INSERT INTO trade_submissions (guild_id, submitter_id, submitter_name, image_url, status, weight, created_at) VALUES (?, ?, ?, ?, 'pending', 1.0, ?)",
+        (interaction.guild.id, interaction.user.id, interaction.user.display_name, proof.url, now_str)
+    )
+    sub_id = c.lastrowid
+    conn.commit()
+
+    embed = discord.Embed(
+        title=f"📜 Trade Submission #{sub_id}",
+        description=f"Submitted by {interaction.user.mention} (`{interaction.user.id}`)",
+        color=discord.Color.orange(),
+        timestamp=datetime.datetime.now()
+    )
+    embed.add_field(name=f"🟢 Your Side ({your_user if your_user != 'None' else interaction.user.display_name})", value=f"**Skins:** {your_skins}\n**DNA:** `{your_dna_offered}`", inline=True)
+    embed.add_field(name=f"🔵 Their Side ({their_user})", value=f"**Skins:** {their_skins}\n**DNA:** `{their_dna_offered}`", inline=True)
+    if time_completed != "None":
+        embed.add_field(name="⏰ Time Completed", value=time_completed, inline=False)
+    embed.set_image(url=proof.url)
+
+    try:
+        view = PublicTradeVotingView(sub_id=sub_id)
+        await target_channel.send(embed=embed, view=view)
+        await interaction.response.send_message(f"✅ Trade submission **#{sub_id}** posted in {target_channel.mention}!", ephemeral=True)
+    except Exception as e:
+        await interaction.response.send_message(f"❌ Failed to post trade submission in {target_channel.mention}: `{e}`", ephemeral=True)
 
 bot.run(DISCORD_TOKEN)
