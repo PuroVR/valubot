@@ -22,7 +22,7 @@ BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
 BOT_VERSION = "R-4.0"
-LAST_UPDATE_DATE = "2026-12-02"
+LAST_UPDATE_DATE = "2026-12-03"
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -83,7 +83,7 @@ c.execute('''CREATE TABLE IF NOT EXISTS lf_settings
 c.execute('''CREATE TABLE IF NOT EXISTS lf_listings 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT, expires_at TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS valuelist_settings 
-             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_ids TEXT)''')
+             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER, message_ids TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS valuereference_settings 
              (guild_id INTEGER PRIMARY KEY, channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
@@ -100,6 +100,12 @@ c.execute('''CREATE TABLE IF NOT EXISTS trade_blocks
              (user_id INTEGER, blocked_user_id INTEGER, PRIMARY KEY (user_id, blocked_user_id))''')
 c.execute('''CREATE TABLE IF NOT EXISTS active_trades 
              (channel_id INTEGER PRIMARY KEY, message_id INTEGER, user1_id INTEGER, user2_id INTEGER, user1_offers TEXT, user2_offers TEXT)''')
+
+# Automatic migration for legacy databases lacking message_ids
+try:
+    c.execute("ALTER TABLE valuelist_settings ADD COLUMN message_ids TEXT;")
+except sqlite3.OperationalError:
+    pass
 conn.commit()
 
 # --- HELPER FUNCTIONS, LICENSE & ACCESS CHECKERS ---
@@ -229,42 +235,6 @@ def resolve_skin(guild_id: int, name_input: str) -> tuple[str, list[str]]:
         return "", matches
     return key, []
 
-def validate_skin_list(guild_id: int, skin_string: str) -> tuple[bool, str, list[str]]:
-    eff_id = get_effective_guild_id(guild_id, "ValueList")
-    skin_names = [s.strip() for s in skin_string.split(",")]
-    for name in skin_names:
-        resolved, ambiguous = resolve_skin(guild_id, name)
-        if ambiguous:
-            return False, f"Ambiguous: {name}", ambiguous
-        c.execute("SELECT name FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved))
-        if not c.fetchone():
-            return False, name, []
-    return True, "", []
-
-def is_blacklisted(member: discord.Member, guild_id: int) -> bool:
-    c.execute("SELECT role_id FROM blacklist_role_settings WHERE guild_id = ?", (guild_id,))
-    row = c.fetchone()
-    if not row:
-        return False
-    blacklist_role_id = row[0]
-    return any(role.id == blacklist_role_id for role in member.roles)
-
-def update_skin_value_delta(guild_id: int, skin_name: str, delta: float):
-    eff_id = get_effective_guild_id(guild_id, "VotedValue")
-    if eff_id == guild_id:
-        eff_id = get_effective_guild_id(guild_id, "ValueList")
-    c.execute("SELECT set_val, voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-    row = c.fetchone()
-    if not row:
-        return
-    set_val, old_voted = row
-    new_voted = max(0.1, round(old_voted + delta, 2))
-    today = datetime.date.today().strftime("%Y-%m-%d")
-    c.execute("UPDATE skins SET voted_val = ? WHERE guild_id = ? AND name = ?", (new_voted, eff_id, skin_name))
-    c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)", (eff_id, skin_name, set_val, new_voted, today))
-    conn.commit()
-
-# --- REFERENCE CHANNEL PARSER & SCANNER (BULK SUPPORT) ---
 def parse_bulk_skin_messages(content: str, embeds: list) -> list[tuple[str, float, str, str]]:
     text_to_parse = content
     if not text_to_parse and embeds:
@@ -570,7 +540,6 @@ async def update_valuelist_board(guild: discord.Guild):
                 try:
                     msg = await channel.fetch_message(old_msg_ids[0])
                     await msg.edit(embed=embed, view=None)
-                    # Delete any leftover secondary messages
                     for extra_id in old_msg_ids[1:]:
                         try:
                             extra_msg = await channel.fetch_message(extra_id)
@@ -610,7 +579,7 @@ async def update_valuelist_board(guild: discord.Guild):
     # Build multi-embed / multi-message chunks respecting Discord 6000-char / 25-field limits
     embeds = []
     current_embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
-    current_char_count = len(current_embed.title) + 50  # base footprint
+    current_char_count = len(current_embed.title) + 50
 
     for cat_name, items in sorted_categories:
         current_chunk = []
@@ -623,7 +592,6 @@ async def update_valuelist_board(guild: discord.Guild):
                 field_title = f"📁 {cat_name} (Part {chunk_index})"
                 field_val = "\n".join(current_chunk)
                 
-                # Check if adding this field exceeds current embed limits (5500 safe cap or 25 fields)
                 if current_char_count + len(field_title) + len(field_val) > 5500 or len(current_embed.fields) >= 25:
                     current_embed.set_footer(text="Updates automatically every 5 minutes (Continued below...)")
                     embeds.append(current_embed)
@@ -659,7 +627,6 @@ async def update_valuelist_board(guild: discord.Guild):
 
     try:
         new_msg_ids = []
-        # Update or send each embed as a separate message in proper sequence
         for i, emb in enumerate(embeds):
             if i < len(old_msg_ids):
                 try:
@@ -672,7 +639,6 @@ async def update_valuelist_board(guild: discord.Guild):
             msg = await channel.send(embed=emb)
             new_msg_ids.append(msg.id)
 
-        # Delete any extra old messages that are no longer needed
         for extra_id in old_msg_ids[len(embeds):]:
             try:
                 extra_msg = await channel.fetch_message(extra_id)
@@ -776,10 +742,6 @@ class TradeTicketView(discord.ui.View):
             await interaction.channel.delete(reason="Trade ticket closed")
         except Exception:
             pass
-
-class ADView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
 
 class PublicTradeVotingView(discord.ui.View):
     def __init__(self, sub_id: int = 0):
@@ -1344,51 +1306,6 @@ async def orderset(interaction: discord.Interaction, category: str, direction: s
 
     await update_valuelist_board(interaction.guild)
     await interaction.response.send_message(f"✅ Category **{clean_cat}** moved **{direction}**. New category order: `{' > '.join(ordered_cats)}`", ephemeral=True)
-
-@bot.tree.command(name="tsubchannelsetpub", description="Set the public channel for community trade submission voting")
-async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"):
-        return
-    c.execute("SELECT priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
-    row = c.fetchone()
-    priv_id = row[0] if row else None
-    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, channel.id, priv_id))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Public trade voting channel set to {channel.mention}.", ephemeral=True)
-
-@bot.tree.command(name="tsubchannelsetpriv", description="Set the private staff review channel for trade submissions")
-async def tsubchannelsetpriv(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"):
-        return
-    c.execute("SELECT pub_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
-    row = c.fetchone()
-    pub_id = row[0] if row else None
-    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, pub_id, channel.id))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Private review channel set to {channel.mention}.", ephemeral=True)
-
-@bot.tree.command(name="tradeimpactroleadd", description="Add trade impact role")
-async def tradeimpactroleadd(interaction: discord.Interaction, role: discord.Role, percentage: float):
-    if not await check_access_predicate(interaction, "ChannelSet"):
-        return
-    c.execute("REPLACE INTO role_impacts (guild_id, role_id, impact_value) VALUES (?, ?, ?)", (interaction.guild.id, role.id, percentage))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Set vote impact for {role.mention} to `{percentage}`.", ephemeral=True)
-
-@bot.tree.command(name="tradeimpactroleview", description="View trade impact roles")
-async def tradeimpactroleview(interaction: discord.Interaction):
-    if not await check_license_predicate(interaction):
-        return
-    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (interaction.guild.id,))
-    rows = c.fetchall()
-    if not rows:
-        await interaction.response.send_message("ℹ️ No custom vote impact roles configured.", ephemeral=True)
-        return
-    lines = []
-    for r_id, val in rows:
-        r_obj = interaction.guild.get_role(r_id)
-        lines.append(f"• {r_obj.mention if r_obj else r_id}: `{val}`")
-    await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 # --- POLL & VALUE COMMANDS ---
 @bot.tree.command(name="votecreate", description="Create a rise/fall value poll for a skin")
