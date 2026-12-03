@@ -375,7 +375,6 @@ async def scan_reference_channel(guild: discord.Guild, channel: discord.TextChan
 
     async for message in channel.history(limit=500):
         if message.author.bot and message.author.id == bot.user.id:
-            # Check if bot message has ReferenceMessageView, ensure buttons are attached
             if not message.components:
                 try:
                     await message.edit(view=ReferenceMessageView())
@@ -579,16 +578,9 @@ async def update_lf_board(guild: discord.Guild):
 
 async def update_valuelist_board(guild: discord.Guild):
     eff_id = get_effective_guild_id(guild.id, "ValueList")
-    c.execute("SELECT channel_id, message_id FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
-    setting = c.fetchone()
-    if not setting or not setting[0]:
-        return
-    channel_id, message_id = setting
-    channel = guild.get_channel(channel_id)
-    if not channel:
-        return
     c.execute("SELECT name, set_val, voted_val, demand, category FROM skins WHERE guild_id = ? ORDER BY voted_val DESC", (eff_id,))
     skins = c.fetchall()
+    
     embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
     if not skins:
         embed.description = "No verified skins tracked yet! Add valid messages to your reference channel and run `/vupdate`."
@@ -599,6 +591,7 @@ async def update_valuelist_board(guild: discord.Guild):
             if cat_name not in categories:
                 categories[cat_name] = []
             categories[cat_name].append(f"**{name.title()}** — Voted: `{voted_val}` | Set: `{set_val}` | Demand: `{demand}`")
+        
         for cat_name, items in categories.items():
             current_chunk = []
             current_length = 0
@@ -619,7 +612,18 @@ async def update_valuelist_board(guild: discord.Guild):
             if current_chunk:
                 field_title = f"📁 {cat_name} (Part {chunk_index})" if chunk_index > 1 else f"📁 {cat_name}"
                 embed.add_field(name=field_title, value="\n".join(current_chunk), inline=False)
+
     embed.set_footer(text="Updates automatically every 5 minutes")
+    
+    c.execute("SELECT channel_id, message_id FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
+    setting = c.fetchone()
+    if not setting or not setting[0]:
+        return
+    channel_id, message_id = setting
+    channel = guild.get_channel(channel_id)
+    if not channel:
+        return
+
     try:
         if message_id:
             try:
@@ -1131,9 +1135,9 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Added interactive **Edit** (Modal) and **Delete** buttons to reference channel entries.\n"
-            "• Bot now automatically replaces user reference posts with its own standardized, parseable format.\n"
-            "• Supported bulk sequential skin entries (4 lines per skin)."
+            "• Added category field chunking to the value list embed to prevent character limit truncation.\n"
+            "• Added interactive **Edit** and **Delete** buttons to bot reference posts.\n"
+            "• Fixed all channel config setters and embed posters."
         ),
         color=discord.Color.green()
     )
