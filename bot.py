@@ -564,16 +564,17 @@ async def update_valuelist_board(guild: discord.Guild):
             categories[cat_name] = []
         categories[cat_name].append(f"**{name.title()}** — Voted: `{voted_val}` | Set: `{set_val}` | Demand: `{demand}`")
 
-    # Fetch custom category ordering
+    # Fetch custom category ordering (lower position number = printed earlier/bottom-most, higher position = printed later/top-most)
     c.execute("SELECT category, position FROM category_order WHERE guild_id = ?", (eff_id,))
     order_map = {row[0]: row[1] for row in c.fetchall()}
 
     def get_category_sort_key(item):
         cat_name = item[0]
         if cat_name in order_map:
-            return (0, order_map[cat_name])
-        return (1, cat_name)
+            return order_map[cat_name]
+        return 999  # default fallback for unconfigured categories
 
+    # Sort categories ascending by position value (lowest position first)
     sorted_categories = sorted(categories.items(), key=get_category_sort_key)
 
     # Build multi-embed / multi-message chunks respecting Discord 6000-char / 25-field limits
@@ -1087,7 +1088,7 @@ async def help_cmd(interaction: discord.Interaction):
         value=(
             "`/value [skin]` — Check a skin's values, demand, and history graph.\n"
             "`/vupdate` — Scan reference channel to sync values and prune unlisted items (`ValueEdits`).\n"
-            "`/orderset [category] [up/down]` — Adjust category display order on the value board (`ValueEdits`).\n"
+            "`/orderset [categories]` — Set category order left-to-right (bottom-to-top) (`ValueEdits`).\n"
             "`/valuereference` — Set the reference channel (`ValueEdits`).\n"
             "`/valuelistchannelset` — Set the live value list board channel (`ChannelSet`).\n"
             "`/aliasadd` — Add a custom alias for a skin."
@@ -1145,8 +1146,8 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Added multi-message sequence support for value lists that exceed 6,000 characters.\n"
-            "• Added `/orderset` command to customize category display positions.\n"
+            "• Updated `/orderset` to allow listing categories comma-separated (left to right = bottom to top).\n"
+            "• Added multi-message sequence support for value lists exceeding 6,000 characters.\n"
             "• Implemented safe embed character budget limits (max 5,800 chars per message)."
         ),
         color=discord.Color.green()
@@ -1260,52 +1261,85 @@ async def vupdate_cmd(interaction: discord.Interaction):
     await update_valuelist_board(interaction.guild)
     await interaction.followup.send(f"✅ `/vupdate` complete! Added: {added}, Updated: {updated}, Pruned: {pruned}", ephemeral=True)
 
-@bot.tree.command(name="orderset", description="Change the display order of categories on the value list")
-@app_commands.choices(direction=[
-    app_commands.Choice(name="Up", value="up"),
-    app_commands.Choice(name="Down", value="down")
-])
-async def orderset(interaction: discord.Interaction, category: str, direction: str):
+@bot.tree.command(name="orderset", description="Set category order by listing them (left to right = bottom to top)")
+async def orderset(interaction: discord.Interaction, categories: str):
     if not await check_access_predicate(interaction, "ValueEdits"):
         return
 
     eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
-    clean_cat = category.strip().title()
-
-    c.execute("SELECT DISTINCT category FROM skins WHERE guild_id = ?", (eff_id,))
-    all_cats = [r[0] if r[0] else "Uncategorized" for r in c.fetchall()]
-    if clean_cat not in all_cats:
-        await interaction.response.send_message(f"❌ Category **{clean_cat}** not found in tracked skins. Available categories: {', '.join(all_cats)}", ephemeral=True)
+    
+    # Parse input list separated by commas
+    input_cats = [c_name.strip().title() for c_name in categories.split(",") if c_name.strip()]
+    if not input_cats:
+        await interaction.response.send_message("❌ Please provide at least one category name.", ephemeral=True)
         return
 
-    c.execute("SELECT category, position FROM category_order WHERE guild_id = ? ORDER BY position ASC", (eff_id,))
-    existing_order = c.fetchall()
-    ordered_cats = [row[0] for row in existing_order]
+    c.execute("SELECT DISTINCT category FROM skins WHERE guild_id = ?", (eff_id,))
+    all_db_cats = {r[0] if r[0] else "Uncategorized" for r in c.fetchall()}
 
-    for cat in all_cats:
-        if cat not in ordered_cats:
-            ordered_cats.append(cat)
+    # Assign positions based on user input order (left-to-right becomes bottom-to-top)
+    # Lower position number = printed earlier (bottom-most)
+    c.execute("DELETE FROM category_order WHERE guild_id = ?", (eff_id,))
+    
+    for idx, cat_name in enumerate(input_cats):
+        c.execute("REPLACE INTO category_order (guild_id, category, position) VALUES (?, ?, ?)", (eff_id, cat_name, idx))
+    
+    # Include any missing existing categories at the top/end automatically
+    max_idx = len(input_cats)
+    for cat_name in all_db_cats:
+        if cat_name not in input_cats:
+            c.execute("REPLACE INTO category_order (guild_id, category, position) VALUES (?, ?, ?)", (eff_id, cat_name, max_idx))
+            max_idx += 1
 
-    if clean_cat in ordered_cats:
-        idx = ordered_cats.index(clean_cat)
-        ordered_cats.remove(clean_cat)
-        if direction == "up":
-            new_idx = max(0, idx - 1)
-        else:
-            new_idx = min(len(ordered_cats), idx + 1)
-        ordered_cats.insert(new_idx, clean_cat)
-    else:
-        if direction == "up":
-            ordered_cats.insert(0, clean_cat)
-        else:
-            ordered_cats.append(clean_cat)
-
-    for pos, cat_name in enumerate(ordered_cats):
-        c.execute("REPLACE INTO category_order (guild_id, category, position) VALUES (?, ?, ?)", (eff_id, cat_name, pos))
     conn.commit()
 
     await update_valuelist_board(interaction.guild)
-    await interaction.response.send_message(f"✅ Category **{clean_cat}** moved **{direction}**. New category order: `{' > '.join(ordered_cats)}`", ephemeral=True)
+    await interaction.response.send_message(f"✅ Value list category order successfully updated!\n**Bottom to Top order:** `{' > '.join(input_cats)}`", ephemeral=True)
+
+@bot.tree.command(name="tsubchannelsetpub", description="Set the public channel for community trade submission voting")
+async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("SELECT priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    priv_id = row[0] if row else None
+    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, channel.id, priv_id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Public trade voting channel set to {channel.mention}.", ephemeral=True)
+
+@bot.tree.command(name="tsubchannelsetpriv", description="Set the private staff review channel for trade submissions")
+async def tsubchannelsetpriv(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("SELECT pub_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    pub_id = row[0] if row else None
+    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, pub_id, channel.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Private review channel set to {channel.mention}.", ephemeral=True)
+
+@bot.tree.command(name="tradeimpactroleadd", description="Add trade impact role")
+async def tradeimpactroleadd(interaction: discord.Interaction, role: discord.Role, percentage: float):
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("REPLACE INTO role_impacts (guild_id, role_id, impact_value) VALUES (?, ?, ?)", (interaction.guild.id, role.id, percentage))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Set vote impact for {role.mention} to `{percentage}`.", ephemeral=True)
+
+@bot.tree.command(name="tradeimpactroleview", description="View trade impact roles")
+async def tradeimpactroleview(interaction: discord.Interaction):
+    if not await check_license_predicate(interaction):
+        return
+    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (interaction.guild.id,))
+    rows = c.fetchall()
+    if not rows:
+        await interaction.response.send_message("ℹ️ No custom vote impact roles configured.", ephemeral=True)
+        return
+    lines = []
+    for r_id, val in rows:
+        r_obj = interaction.guild.get_role(r_id)
+        lines.append(f"• {r_obj.mention if r_obj else r_id}: `{val}`")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 # --- POLL & VALUE COMMANDS ---
 @bot.tree.command(name="votecreate", description="Create a rise/fall value poll for a skin")
