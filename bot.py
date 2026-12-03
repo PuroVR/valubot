@@ -21,8 +21,8 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "P3.6-S"
-LAST_UPDATE_DATE = "2026-11-30"
+BOT_VERSION = "R-4.0"
+LAST_UPDATE_DATE = "2026-12-02"
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -581,40 +581,6 @@ async def update_valuelist_board(guild: discord.Guild):
     c.execute("SELECT name, set_val, voted_val, demand, category FROM skins WHERE guild_id = ? ORDER BY voted_val DESC", (eff_id,))
     skins = c.fetchall()
     
-    embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
-    if not skins:
-        embed.description = "No verified skins tracked yet! Add valid messages to your reference channel and run `/vupdate`."
-    else:
-        categories = {}
-        for name, set_val, voted_val, demand, cat in skins:
-            cat_name = cat if cat else "Uncategorized"
-            if cat_name not in categories:
-                categories[cat_name] = []
-            categories[cat_name].append(f"**{name.title()}** — Voted: `{voted_val}` | Set: `{set_val}` | Demand: `{demand}`")
-        
-        for cat_name, items in categories.items():
-            current_chunk = []
-            current_length = 0
-            chunk_index = 1
-            for item in items:
-                line_len = len(item) + 1
-                if current_length + line_len > 1000:
-                    field_title = f"📁 {cat_name} (Part {chunk_index})" if chunk_index > 1 or len(current_chunk) < len(items) else f"📁 {cat_name}"
-                    if chunk_index == 1:
-                        field_title = f"📁 {cat_name} (Part 1)"
-                    embed.add_field(name=field_title, value="\n".join(current_chunk), inline=False)
-                    current_chunk = [item]
-                    current_length = line_len
-                    chunk_index += 1
-                else:
-                    current_chunk.append(item)
-                    current_length += line_len
-            if current_chunk:
-                field_title = f"📁 {cat_name} (Part {chunk_index})" if chunk_index > 1 else f"📁 {cat_name}"
-                embed.add_field(name=field_title, value="\n".join(current_chunk), inline=False)
-
-    embed.set_footer(text="Updates automatically every 5 minutes")
-    
     c.execute("SELECT channel_id, message_id FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
     setting = c.fetchone()
     if not setting or not setting[0]:
@@ -623,6 +589,78 @@ async def update_valuelist_board(guild: discord.Guild):
     channel = guild.get_channel(channel_id)
     if not channel:
         return
+
+    if not skins:
+        embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
+        embed.description = "No verified skins tracked yet! Add valid messages to your reference channel and run `/vupdate`."
+        embed.set_footer(text="Updates automatically every 5 minutes")
+        
+        try:
+            if message_id:
+                try:
+                    msg = await channel.fetch_message(message_id)
+                    await msg.edit(embed=embed, view=None)
+                    return
+                except discord.NotFound:
+                    pass
+            msg = await channel.send(embed=embed)
+            c.execute("UPDATE valuelist_settings SET message_id = ? WHERE guild_id = ?", (msg.id, guild.id))
+            conn.commit()
+        except Exception as e:
+            print(f"[ERROR] Updating value list board in {guild.name}: {e}")
+        return
+
+    categories = {}
+    for name, set_val, voted_val, demand, cat in skins:
+        cat_name = cat if cat else "Uncategorized"
+        if cat_name not in categories:
+            categories[cat_name] = []
+        categories[cat_name].append(f"**{name.title()}** — Voted: `{voted_val}` | Set: `{set_val}` | Demand: `{demand}`")
+
+    fields = []
+    base_title = "📈 Live Dinosaur Value List"
+    footer_text = "Updates automatically every 5 minutes"
+    base_len = len(base_title) + len(footer_text)
+
+    current_embed_char_count = base_len
+    current_embed_fields = []
+
+    for cat_name, items in categories.items():
+        current_chunk = []
+        current_length = 0
+        chunk_index = 1
+        
+        for item in items:
+            line_len = len(item) + 1
+            if current_length + line_len > 1000:
+                field_title = f"📁 {cat_name} (Part {chunk_index})"
+                field_val = "\n".join(current_chunk)
+                
+                if current_embed_char_count + len(field_title) + len(field_val) > 5800 or len(current_embed_fields) >= 25:
+                    break
+                
+                current_embed_fields.append((field_title, field_val))
+                current_embed_char_count += len(field_title) + len(field_val)
+                
+                current_chunk = [item]
+                current_length = line_len
+                chunk_index += 1
+            else:
+                current_chunk.append(item)
+                current_length += line_len
+                
+        if current_chunk:
+            field_title = f"📁 {cat_name} (Part {chunk_index})" if chunk_index > 1 else f"📁 {cat_name}"
+            field_val = "\n".join(current_chunk)
+            
+            if current_embed_char_count + len(field_title) + len(field_val) <= 5800 and len(current_embed_fields) < 25:
+                current_embed_fields.append((field_title, field_val))
+                current_embed_char_count += len(field_title) + len(field_val)
+
+    embed = discord.Embed(title=base_title, color=discord.Color.gold(), timestamp=datetime.datetime.now())
+    for f_title, f_val in current_embed_fields:
+        embed.add_field(name=f_title, value=f_val, inline=False)
+    embed.set_footer(text=footer_text)
 
     try:
         if message_id:
@@ -1135,7 +1173,7 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Added category field chunking to the value list embed to prevent character limit truncation.\n"
+            "• Implemented safe embed character budget limits (max 5,800 chars) to completely prevent the 6,000 character limit truncation error.\n"
             "• Added interactive **Edit** and **Delete** buttons to bot reference posts.\n"
             "• Fixed all channel config setters and embed posters."
         ),
