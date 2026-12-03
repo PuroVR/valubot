@@ -62,6 +62,8 @@ c.execute('''CREATE TABLE IF NOT EXISTS role_permissions
 # --- CORE TABLES (Isolated by guild_id) ---
 c.execute('''CREATE TABLE IF NOT EXISTS skins 
              (guild_id INTEGER, name TEXT, set_val REAL, voted_val REAL, demand TEXT, category TEXT DEFAULT 'Uncategorized', PRIMARY KEY (guild_id, name))''')
+c.execute('''CREATE TABLE IF NOT EXISTS category_order 
+             (guild_id INTEGER, category TEXT, position INTEGER, PRIMARY KEY (guild_id, category))''')
 c.execute('''CREATE TABLE IF NOT EXISTS history 
              (guild_id INTEGER, name TEXT, set_val REAL, voted_val REAL, date TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS skin_aliases 
@@ -81,7 +83,7 @@ c.execute('''CREATE TABLE IF NOT EXISTS lf_settings
 c.execute('''CREATE TABLE IF NOT EXISTS lf_listings 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT, expires_at TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS valuelist_settings 
-             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER)''')
+             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_ids TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS valuereference_settings 
              (guild_id INTEGER PRIMARY KEY, channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
@@ -246,40 +248,6 @@ def is_blacklisted(member: discord.Member, guild_id: int) -> bool:
         return False
     blacklist_role_id = row[0]
     return any(role.id == blacklist_role_id for role in member.roles)
-
-def get_user_vote_impact(guild: discord.Guild, member: discord.Member) -> float:
-    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (guild.id,))
-    rows = c.fetchall()
-    highest_impact = 0.0
-    for role_id, impact in rows:
-        role = guild.get_role(role_id)
-        if role and role in member.roles:
-            if impact > highest_impact:
-                highest_impact = impact
-    if highest_impact > 0.0:
-        return highest_impact
-    if member.id == guild.owner_id:
-        return 1.0
-    c.execute("SELECT role_id FROM vote_role_settings WHERE guild_id = ?", (guild.id,))
-    row = c.fetchone()
-    if not row:
-        return 0.2
-    required_role_id = row[0]
-    if any(role.id == required_role_id for role in member.roles):
-        return 0.2
-    return 0.0
-
-def check_voter_permissions(interaction: discord.Interaction) -> bool:
-    if is_blacklisted(interaction.user, interaction.guild.id):
-        return False
-    if interaction.user.id == interaction.guild.owner_id:
-        return True
-    c.execute("SELECT role_id FROM vote_role_settings WHERE guild_id = ?", (interaction.guild.id,))
-    row = c.fetchone()
-    if not row:
-        return True
-    required_role_id = row[0]
-    return any(role.id == required_role_id for role in interaction.user.roles)
 
 def update_skin_value_delta(guild_id: int, skin_name: str, delta: float):
     eff_id = get_effective_guild_id(guild_id, "VotedValue")
@@ -581,14 +549,16 @@ async def update_valuelist_board(guild: discord.Guild):
     c.execute("SELECT name, set_val, voted_val, demand, category FROM skins WHERE guild_id = ? ORDER BY voted_val DESC", (eff_id,))
     skins = c.fetchall()
     
-    c.execute("SELECT channel_id, message_id FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
+    c.execute("SELECT channel_id, message_ids FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
     setting = c.fetchone()
     if not setting or not setting[0]:
         return
-    channel_id, message_id = setting
+    channel_id, old_msg_ids_json = setting
     channel = guild.get_channel(channel_id)
     if not channel:
         return
+
+    old_msg_ids = json.loads(old_msg_ids_json) if old_msg_ids_json else []
 
     if not skins:
         embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
@@ -596,20 +566,28 @@ async def update_valuelist_board(guild: discord.Guild):
         embed.set_footer(text="Updates automatically every 5 minutes")
         
         try:
-            if message_id:
+            if old_msg_ids:
                 try:
-                    msg = await channel.fetch_message(message_id)
+                    msg = await channel.fetch_message(old_msg_ids[0])
                     await msg.edit(embed=embed, view=None)
+                    # Delete any leftover secondary messages
+                    for extra_id in old_msg_ids[1:]:
+                        try:
+                            extra_msg = await channel.fetch_message(extra_id)
+                            await extra_msg.delete()
+                        except Exception:
+                            pass
                     return
                 except discord.NotFound:
                     pass
             msg = await channel.send(embed=embed)
-            c.execute("UPDATE valuelist_settings SET message_id = ? WHERE guild_id = ?", (msg.id, guild.id))
+            c.execute("UPDATE valuelist_settings SET message_ids = ? WHERE guild_id = ?", (json.dumps([msg.id]), guild.id))
             conn.commit()
         except Exception as e:
             print(f"[ERROR] Updating value list board in {guild.name}: {e}")
         return
 
+    # Group skins by category
     categories = {}
     for name, set_val, voted_val, demand, cat in skins:
         cat_name = cat if cat else "Uncategorized"
@@ -617,15 +595,24 @@ async def update_valuelist_board(guild: discord.Guild):
             categories[cat_name] = []
         categories[cat_name].append(f"**{name.title()}** — Voted: `{voted_val}` | Set: `{set_val}` | Demand: `{demand}`")
 
-    fields = []
-    base_title = "📈 Live Dinosaur Value List"
-    footer_text = "Updates automatically every 5 minutes"
-    base_len = len(base_title) + len(footer_text)
+    # Fetch custom category ordering
+    c.execute("SELECT category, position FROM category_order WHERE guild_id = ?", (eff_id,))
+    order_map = {row[0]: row[1] for row in c.fetchall()}
 
-    current_embed_char_count = base_len
-    current_embed_fields = []
+    def get_category_sort_key(item):
+        cat_name = item[0]
+        if cat_name in order_map:
+            return (0, order_map[cat_name])
+        return (1, cat_name)
 
-    for cat_name, items in categories.items():
+    sorted_categories = sorted(categories.items(), key=get_category_sort_key)
+
+    # Build multi-embed / multi-message chunks respecting Discord 6000-char / 25-field limits
+    embeds = []
+    current_embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
+    current_char_count = len(current_embed.title) + 50  # base footprint
+
+    for cat_name, items in sorted_categories:
         current_chunk = []
         current_length = 0
         chunk_index = 1
@@ -636,11 +623,16 @@ async def update_valuelist_board(guild: discord.Guild):
                 field_title = f"📁 {cat_name} (Part {chunk_index})"
                 field_val = "\n".join(current_chunk)
                 
-                if current_embed_char_count + len(field_title) + len(field_val) > 5800 or len(current_embed_fields) >= 25:
-                    break
-                
-                current_embed_fields.append((field_title, field_val))
-                current_embed_char_count += len(field_title) + len(field_val)
+                # Check if adding this field exceeds current embed limits (5500 safe cap or 25 fields)
+                if current_char_count + len(field_title) + len(field_val) > 5500 or len(current_embed.fields) >= 25:
+                    current_embed.set_footer(text="Updates automatically every 5 minutes (Continued below...)")
+                    embeds.append(current_embed)
+                    current_embed = discord.Embed(color=discord.Color.gold(), timestamp=datetime.datetime.now())
+                    current_char_count = 50
+                    chunk_index = 1
+
+                current_embed.add_field(name=field_title, value=field_val, inline=False)
+                current_char_count += len(field_title) + len(field_val)
                 
                 current_chunk = [item]
                 current_length = line_len
@@ -653,25 +645,42 @@ async def update_valuelist_board(guild: discord.Guild):
             field_title = f"📁 {cat_name} (Part {chunk_index})" if chunk_index > 1 else f"📁 {cat_name}"
             field_val = "\n".join(current_chunk)
             
-            if current_embed_char_count + len(field_title) + len(field_val) <= 5800 and len(current_embed_fields) < 25:
-                current_embed_fields.append((field_title, field_val))
-                current_embed_char_count += len(field_title) + len(field_val)
+            if current_char_count + len(field_title) + len(field_val) > 5500 or len(current_embed.fields) >= 25:
+                current_embed.set_footer(text="Updates automatically every 5 minutes (Continued below...)")
+                embeds.append(current_embed)
+                current_embed = discord.Embed(color=discord.Color.gold(), timestamp=datetime.datetime.now())
+                current_char_count = 50
 
-    embed = discord.Embed(title=base_title, color=discord.Color.gold(), timestamp=datetime.datetime.now())
-    for f_title, f_val in current_embed_fields:
-        embed.add_field(name=f_title, value=f_val, inline=False)
-    embed.set_footer(text=footer_text)
+            current_embed.add_field(name=field_title, value=field_val, inline=False)
+            current_char_count += len(field_title) + len(field_val)
+
+    current_embed.set_footer(text="Updates automatically every 5 minutes")
+    embeds.append(current_embed)
 
     try:
-        if message_id:
+        new_msg_ids = []
+        # Update or send each embed as a separate message in proper sequence
+        for i, emb in enumerate(embeds):
+            if i < len(old_msg_ids):
+                try:
+                    msg = await channel.fetch_message(old_msg_ids[i])
+                    await msg.edit(embed=emb, view=None)
+                    new_msg_ids.append(msg.id)
+                    continue
+                except discord.NotFound:
+                    pass
+            msg = await channel.send(embed=emb)
+            new_msg_ids.append(msg.id)
+
+        # Delete any extra old messages that are no longer needed
+        for extra_id in old_msg_ids[len(embeds):]:
             try:
-                msg = await channel.fetch_message(message_id)
-                await msg.edit(embed=embed, view=None)
-                return
-            except discord.NotFound:
+                extra_msg = await channel.fetch_message(extra_id)
+                await extra_msg.delete()
+            except Exception:
                 pass
-        msg = await channel.send(embed=embed)
-        c.execute("UPDATE valuelist_settings SET message_id = ? WHERE guild_id = ?", (msg.id, guild.id))
+
+        c.execute("UPDATE valuelist_settings SET message_ids = ? WHERE guild_id = ?", (json.dumps(new_msg_ids), guild.id))
         conn.commit()
     except Exception as e:
         print(f"[ERROR] Updating value list board in {guild.name}: {e}")
@@ -881,7 +890,7 @@ EXPECTED_COMMANDS = [
     "help", "info", "postupdatelog", "say",
     "blacklistroleset", "blacklist",
     "pollchannelset", "setvoterole", "wflchannelset", "lfchannelset",
-    "valuelistchannelset", "valuereference", "vupdate",
+    "valuelistchannelset", "valuereference", "vupdate", "orderset",
     "tsubchannelsetpub", "tsubchannelsetpriv",
     "tradeimpactroleadd", "tradeimpactroleview",
     "votecreate", "comparevotecreate", "resend",
@@ -1116,6 +1125,7 @@ async def help_cmd(interaction: discord.Interaction):
         value=(
             "`/value [skin]` — Check a skin's values, demand, and history graph.\n"
             "`/vupdate` — Scan reference channel to sync values and prune unlisted items (`ValueEdits`).\n"
+            "`/orderset [category] [up/down]` — Adjust category display order on the value board (`ValueEdits`).\n"
             "`/valuereference` — Set the reference channel (`ValueEdits`).\n"
             "`/valuelistchannelset` — Set the live value list board channel (`ChannelSet`).\n"
             "`/aliasadd` — Add a custom alias for a skin."
@@ -1173,9 +1183,9 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Implemented safe embed character budget limits (max 5,800 chars) to completely prevent the 6,000 character limit truncation error.\n"
-            "• Added interactive **Edit** and **Delete** buttons to bot reference posts.\n"
-            "• Fixed all channel config setters and embed posters."
+            "• Added multi-message sequence support for value lists that exceed 6,000 characters.\n"
+            "• Added `/orderset` command to customize category display positions.\n"
+            "• Implemented safe embed character budget limits (max 5,800 chars per message)."
         ),
         color=discord.Color.green()
     )
@@ -1259,7 +1269,7 @@ async def lfchannelset(interaction: discord.Interaction, channel: discord.TextCh
 async def valuelistchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await check_access_predicate(interaction, "ChannelSet"):
         return
-    c.execute("REPLACE INTO valuelist_settings (guild_id, channel_id, message_id) VALUES (?, ?, NULL)", (interaction.guild.id, channel.id))
+    c.execute("REPLACE INTO valuelist_settings (guild_id, channel_id, message_ids) VALUES (?, ?, NULL)", (interaction.guild.id, channel.id))
     conn.commit()
     await interaction.response.defer(ephemeral=True)
     await update_valuelist_board(interaction.guild)
@@ -1287,6 +1297,53 @@ async def vupdate_cmd(interaction: discord.Interaction):
     added, updated, pruned = await scan_reference_channel(interaction.guild, channel)
     await update_valuelist_board(interaction.guild)
     await interaction.followup.send(f"✅ `/vupdate` complete! Added: {added}, Updated: {updated}, Pruned: {pruned}", ephemeral=True)
+
+@bot.tree.command(name="orderset", description="Change the display order of categories on the value list")
+@app_commands.choices(direction=[
+    app_commands.Choice(name="Up", value="up"),
+    app_commands.Choice(name="Down", value="down")
+])
+async def orderset(interaction: discord.Interaction, category: str, direction: str):
+    if not await check_access_predicate(interaction, "ValueEdits"):
+        return
+
+    eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+    clean_cat = category.strip().title()
+
+    c.execute("SELECT DISTINCT category FROM skins WHERE guild_id = ?", (eff_id,))
+    all_cats = [r[0] if r[0] else "Uncategorized" for r in c.fetchall()]
+    if clean_cat not in all_cats:
+        await interaction.response.send_message(f"❌ Category **{clean_cat}** not found in tracked skins. Available categories: {', '.join(all_cats)}", ephemeral=True)
+        return
+
+    c.execute("SELECT category, position FROM category_order WHERE guild_id = ? ORDER BY position ASC", (eff_id,))
+    existing_order = c.fetchall()
+    ordered_cats = [row[0] for row in existing_order]
+
+    for cat in all_cats:
+        if cat not in ordered_cats:
+            ordered_cats.append(cat)
+
+    if clean_cat in ordered_cats:
+        idx = ordered_cats.index(clean_cat)
+        ordered_cats.remove(clean_cat)
+        if direction == "up":
+            new_idx = max(0, idx - 1)
+        else:
+            new_idx = min(len(ordered_cats), idx + 1)
+        ordered_cats.insert(new_idx, clean_cat)
+    else:
+        if direction == "up":
+            ordered_cats.insert(0, clean_cat)
+        else:
+            ordered_cats.append(clean_cat)
+
+    for pos, cat_name in enumerate(ordered_cats):
+        c.execute("REPLACE INTO category_order (guild_id, category, position) VALUES (?, ?, ?)", (eff_id, cat_name, pos))
+    conn.commit()
+
+    await update_valuelist_board(interaction.guild)
+    await interaction.response.send_message(f"✅ Category **{clean_cat}** moved **{direction}**. New category order: `{' > '.join(ordered_cats)}`", ephemeral=True)
 
 @bot.tree.command(name="tsubchannelsetpub", description="Set the public channel for community trade submission voting")
 async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
