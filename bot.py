@@ -21,7 +21,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "R-4.0"
+BOT_VERSION = "W-4.2"
 LAST_UPDATE_DATE = "2026-12-03"
 
 intents = discord.Intents.default()
@@ -59,13 +59,13 @@ c.execute('''CREATE TABLE IF NOT EXISTS link_tokens
 c.execute('''CREATE TABLE IF NOT EXISTS role_permissions 
              (guild_id INTEGER, role_id INTEGER, permission TEXT, PRIMARY KEY (guild_id, role_id, permission))''')
 
-# --- CORE TABLES (Isolated by guild_id) ---
+# --- CORE TABLES (Isolated by guild_id, supporting numeric ranges) ---
 c.execute('''CREATE TABLE IF NOT EXISTS skins 
-             (guild_id INTEGER, name TEXT, set_val REAL, voted_val REAL, demand TEXT, category TEXT DEFAULT 'Uncategorized', PRIMARY KEY (guild_id, name))''')
+             (guild_id INTEGER, name TEXT, set_min REAL, set_max REAL, voted_min REAL, voted_max REAL, demand TEXT, category TEXT DEFAULT 'Uncategorized', PRIMARY KEY (guild_id, name))''')
 c.execute('''CREATE TABLE IF NOT EXISTS category_order 
              (guild_id INTEGER, category TEXT, position INTEGER, PRIMARY KEY (guild_id, category))''')
 c.execute('''CREATE TABLE IF NOT EXISTS history 
-             (guild_id INTEGER, name TEXT, set_val REAL, voted_val REAL, date TEXT)''')
+             (guild_id INTEGER, name TEXT, set_min REAL, set_max REAL, voted_min REAL, voted_max REAL, date TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS skin_aliases 
              (guild_id INTEGER, alias TEXT, skin_name TEXT, PRIMARY KEY (guild_id, alias))''')
 c.execute('''CREATE TABLE IF NOT EXISTS votes 
@@ -101,9 +101,20 @@ c.execute('''CREATE TABLE IF NOT EXISTS trade_blocks
 c.execute('''CREATE TABLE IF NOT EXISTS active_trades 
              (channel_id INTEGER PRIMARY KEY, message_id INTEGER, user1_id INTEGER, user2_id INTEGER, user1_offers TEXT, user2_offers TEXT)''')
 
-# Automatic migration for legacy databases lacking message_ids
+# Automatic migration for legacy databases lacking message_ids or range columns
 try:
     c.execute("ALTER TABLE valuelist_settings ADD COLUMN message_ids TEXT;")
+except sqlite3.OperationalError:
+    pass
+try:
+    c.execute("ALTER TABLE skins ADD COLUMN set_min REAL;")
+    c.execute("ALTER TABLE skins ADD COLUMN set_max REAL;")
+    c.execute("ALTER TABLE skins ADD COLUMN voted_min REAL;")
+    c.execute("ALTER TABLE skins ADD COLUMN voted_max REAL;")
+    c.execute("ALTER TABLE history ADD COLUMN set_min REAL;")
+    c.execute("ALTER TABLE history ADD COLUMN set_max REAL;")
+    c.execute("ALTER TABLE history ADD COLUMN voted_min REAL;")
+    c.execute("ALTER TABLE history ADD COLUMN voted_max REAL;")
 except sqlite3.OperationalError:
     pass
 conn.commit()
@@ -158,6 +169,29 @@ def get_effective_guild_id(guild_id: int, feature_type: str) -> int:
     row = c.fetchone()
     return row[0] if row else guild_id
 
+def parse_value_input(val_input: str) -> tuple[float, float]:
+    """Parses single number or two numbers separated by a dash into (min, max)."""
+    clean_str = str(val_input).strip().replace(",", "")
+    if "-" in clean_str:
+        parts = clean_str.split("-", 1)
+        try:
+            low = float(parts[0].strip())
+            high = float(parts[1].strip())
+            return (min(low, high), max(low, high))
+        except ValueError:
+            pass
+    try:
+        single = float(clean_str)
+        return (single, single)
+    except ValueError:
+        return (0.0, 0.0)
+
+def format_value_display(min_val: float, max_val: float) -> str:
+    """Formats min and max numbers nicely for embeds."""
+    if min_val == max_val:
+        return f"`{min_val}`"
+    return f"`{min_val} - {max_val}`"
+
 def parse_demand_value(demand_str: str) -> float:
     if not demand_str:
         return 4.0
@@ -181,24 +215,31 @@ def parse_demand_value(demand_str: str) -> float:
 
 def calculate_offer_stats(guild_id: int, skin_list: list):
     if not skin_list:
-        return 0.0, 0.0, "0.0/8"
+        return "(0.0)", "(0.0)", "0.0/8"
     eff_id = get_effective_guild_id(guild_id, "ValueList")
-    total_set = 0.0
-    total_voted = 0.0
+    min_set_total = 0.0
+    max_set_total = 0.0
+    min_voted_total = 0.0
+    max_voted_total = 0.0
     demand_sum = 0.0
     valid_count = 0
     for skin_key in skin_list:
-        c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_key))
+        c.execute("SELECT set_min, set_max, voted_min, voted_max, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_key))
         row = c.fetchone()
         if row:
-            total_set += row[0]
-            total_voted += row[1]
-            demand_sum += parse_demand_value(row[2])
+            min_set_total += (row[0] if row[0] is not None else 0.0)
+            max_set_total += (row[1] if row[1] is not None else row[0] if row[0] is not None else 0.0)
+            min_voted_total += (row[2] if row[2] is not None else 0.0)
+            max_voted_total += (row[3] if row[3] is not None else row[2] if row[2] is not None else 0.0)
+            demand_sum += parse_demand_value(row[4])
             valid_count += 1
     if valid_count == 0:
-        return 0.0, 0.0, "0.0/8"
+        return "(0.0)", "(0.0)", "0.0/8"
     avg_demand = round(demand_sum / valid_count, 1)
-    return round(total_set, 1), round(total_voted, 1), f"{avg_demand}/8"
+    
+    set_str = f"`{round(min_set_total, 1)}`" if min_set_total == max_set_total else f"`{round(min_set_total, 1)} - {round(max_set_total, 1)}`"
+    voted_str = f"`{round(min_voted_total, 1)}`" if min_voted_total == max_voted_total else f"`{round(min_voted_total, 1)} - {round(max_voted_total, 1)}`"
+    return set_str, voted_str, f"{avg_demand}/8"
 
 def build_trade_offer_embed(guild: discord.Guild, user1_id: int, user2_id: int, user1_offers: list, user2_offers: list):
     u1 = guild.get_member(user1_id)
@@ -210,8 +251,8 @@ def build_trade_offer_embed(guild: discord.Guild, user1_id: int, user2_id: int, 
     u1_items_str = "\n".join([f"• {s.title()}" for s in user1_offers]) if user1_offers else "*No items added yet*"
     u2_items_str = "\n".join([f"• {s.title()}" for s in user2_offers]) if user2_offers else "*No items added yet*"
     embed = discord.Embed(title="⚖️ Live Trade Offer Calculator", description="Use `/addoffer` and `/removeoffer` to update your side of the trade.", color=discord.Color.blurple())
-    u1_field = f"🛡️ **Total Set Value:** `{u1_set}`\n🗳️ **Total Voted Value:** `{u1_voted}`\n📊 **Average Demand:** `{u1_demand}`\n───────────────\n{u1_items_str}"
-    u2_field = f"🛡️ **Total Set Value:** `{u2_set}`\n🗳️ **Total Voted Value:** `{u2_voted}`\n📊 **Average Demand:** `{u2_demand}`\n───────────────\n{u2_items_str}"
+    u1_field = f"🛡️ **Total Set Value:** {u1_set}\n🗳️ **Total Voted Value:** {u1_voted}\n📊 **Average Demand:** `{u1_demand}`\n───────────────\n{u1_items_str}"
+    u2_field = f"🛡️ **Total Set Value:** {u2_set}\n🗳️ **Total Voted Value:** {u2_voted}\n📊 **Average Demand:** `{u2_demand}`\n───────────────\n{u2_items_str}"
     embed.add_field(name=f"🟢 {u1_name}'s Offer", value=u1_field, inline=True)
     embed.add_field(name=f"🔵 {u2_name}'s Offer", value=u2_field, inline=True)
     return embed
@@ -235,7 +276,7 @@ def resolve_skin(guild_id: int, name_input: str) -> tuple[str, list[str]]:
         return "", matches
     return key, []
 
-def parse_bulk_skin_messages(content: str, embeds: list) -> list[tuple[str, float, str, str]]:
+def parse_bulk_skin_messages(content: str, embeds: list) -> list[tuple[str, float, float, str, str]]:
     text_to_parse = content
     if not text_to_parse and embeds:
         emb = embeds[0]
@@ -256,36 +297,34 @@ def parse_bulk_skin_messages(content: str, embeds: list) -> list[tuple[str, floa
     )
 
     if has_labels:
-        current_skin, current_val, current_demand, current_tier = None, None, None, None
+        current_skin, current_min, current_max, current_demand, current_tier = None, None, None, None, None
         for line in lines:
             lower_line = line.lower()
             if lower_line.startswith("skin:") or lower_line.startswith("item:") or lower_line.startswith("name:"):
-                if current_skin and current_val is not None:
-                    parsed_skins.append((current_skin, current_val, current_demand or "8/8", current_tier or "Uncategorized"))
-                    current_skin, current_val, current_demand, current_tier = None, None, None, None
+                if current_skin and current_min is not None:
+                    parsed_skins.append((current_skin, current_min, current_max, current_demand or "8/8", current_tier or "Uncategorized"))
+                    current_skin, current_min, current_max, current_demand, current_tier = None, None, None, None, None
                 current_skin = line.split(":", 1)[1].strip().lower()
             elif lower_line.startswith("value:") or lower_line.startswith("set value:"):
-                try:
-                    current_val = float(line.split(":", 1)[1].strip().replace(",", ""))
-                except ValueError:
-                    pass
+                val_raw = line.split(":", 1)[1].strip()
+                current_min, current_max = parse_value_input(val_raw)
             elif lower_line.startswith("demand:"):
                 current_demand = line.split(":", 1)[1].strip()
             elif lower_line.startswith("tier:") or lower_line.startswith("category:") or lower_line.startswith("cat:"):
                 current_tier = line.split(":", 1)[1].strip()
 
-        if current_skin and current_val is not None:
-            parsed_skins.append((current_skin, current_val, current_demand or "8/8", current_tier or "Uncategorized"))
+        if current_skin and current_min is not None:
+            parsed_skins.append((current_skin, current_min, current_max, current_demand or "8/8", current_tier or "Uncategorized"))
     else:
         i = 0
         while i < len(lines):
             if i + 1 < len(lines):
                 skin_name = lines[i].lower()
                 try:
-                    val = float(lines[i+1].replace(",", ""))
+                    val_min, val_max = parse_value_input(lines[i+1])
                     demand = lines[i+2] if i + 2 < len(lines) else "8/8"
                     tier = lines[i+3] if i + 3 < len(lines) else "Uncategorized"
-                    parsed_skins.append((skin_name, val, demand, tier))
+                    parsed_skins.append((skin_name, val_min, val_max, demand, tier))
                     i += 4
                 except ValueError:
                     i += 1
@@ -322,18 +361,19 @@ async def scan_reference_channel(guild: discord.Guild, channel: discord.TextChan
         extracted_skins = parse_bulk_skin_messages(message.content, message.embeds)
         await apply_reference_reaction(message, len(extracted_skins))
 
-        for skin_name, val, demand, tier in extracted_skins:
-            if skin_name and val is not None:
+        for skin_name, v_min, v_max, demand, tier in extracted_skins:
+            if skin_name and v_min is not None:
                 scanned_skins.add(skin_name)
-                c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+                c.execute("SELECT voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
                 existing = c.fetchone()
-                voted_val = existing[0] if existing else val
+                voted_min = existing[0] if existing and existing[0] is not None else v_min
+                voted_max = existing[1] if existing and existing[1] is not None else v_max
                 
                 today = datetime.date.today().strftime("%Y-%m-%d")
-                c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
-                          (eff_id, skin_name, val, voted_val, demand, tier))
-                c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
-                          (eff_id, skin_name, val, voted_val, today))
+                c.execute("REPLACE INTO skins (guild_id, name, set_min, set_max, voted_min, voted_max, demand, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                          (eff_id, skin_name, v_min, v_max, voted_min, voted_max, demand, tier))
+                c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                          (eff_id, skin_name, v_min, v_max, voted_min, voted_max, today))
                 if existing:
                     count_updated += 1
                 else:
@@ -356,7 +396,7 @@ class ReferenceEditModal(discord.ui.Modal, title="Edit Reference Skin Entry"):
     content_input = discord.ui.TextInput(
         label="Skin Data (Standard Format)",
         style=discord.TextStyle.paragraph,
-        placeholder="Skin\nValue\nDemand\nTier",
+        placeholder="Skin\nValue Range\nDemand\nTier",
         required=True,
         max_length=2000
     )
@@ -382,30 +422,32 @@ class ReferenceEditModal(discord.ui.Modal, title="Edit Reference Skin Entry"):
         eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
 
         old_skins = parse_bulk_skin_messages(self.message.content, self.message.embeds)
-        for skin_name, _, _, _ in old_skins:
+        for skin_name, _, _, _, _ in old_skins:
             c.execute("DELETE FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
             c.execute("DELETE FROM history WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
 
         today = datetime.date.today().strftime("%Y-%m-%d")
-        for skin_name, val, demand, tier in extracted_skins:
-            c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+        for skin_name, v_min, v_max, demand, tier in extracted_skins:
+            c.execute("SELECT voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
             existing = c.fetchone()
-            voted_val = existing[0] if existing else val
-            c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
-                      (eff_id, skin_name, val, voted_val, demand, tier))
-            c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
-                      (eff_id, skin_name, val, voted_val, today))
+            v_min_voted = existing[0] if existing and existing[0] is not None else v_min
+            v_max_voted = existing[1] if existing and existing[1] is not None else v_max
+            c.execute("REPLACE INTO skins (guild_id, name, set_min, set_max, voted_min, voted_max, demand, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                      (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, demand, tier))
+            c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                      (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, today))
         conn.commit()
 
         formatted_lines = []
-        for skin_name, val, demand, tier in extracted_skins:
-            formatted_lines.extend([skin_name.title(), str(val), demand, tier])
+        for skin_name, v_min, v_max, demand, tier in extracted_skins:
+            val_str = f"{int(v_min) if v_min.is_integer() else v_min} - {int(v_max) if v_max.is_integer() else v_max}" if v_min != v_max else str(int(v_min) if v_min.is_integer() else v_min)
+            formatted_lines.extend([skin_name.title(), val_str, demand, tier])
         new_text = "\n".join(formatted_lines)
 
         try:
-            await self.message.edit(content=new_text, view=self.message.view)
-        except Exception:
-            pass
+            await self.message.edit(content=new_text, view=ReferenceMessageView())
+        except Exception as e:
+            print(f"[ERROR] Failed to edit reference message: {e}")
 
         await update_valuelist_board(interaction.guild)
         await interaction.response.send_message("✅ Reference entry updated successfully!", ephemeral=True)
@@ -429,7 +471,7 @@ class ReferenceMessageView(discord.ui.View):
         extracted_skins = parse_bulk_skin_messages(interaction.message.content, interaction.message.embeds)
         eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
         
-        for skin_name, _, _, _ in extracted_skins:
+        for skin_name, _, _, _, _ in extracted_skins:
             c.execute("DELETE FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
             c.execute("DELETE FROM history WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
         conn.commit()
@@ -456,22 +498,24 @@ async def on_message(message: discord.Message):
             await apply_reference_reaction(message, len(extracted_skins))
             if extracted_skins:
                 eff_id = get_effective_guild_id(message.guild.id, "ValueList")
-                for skin_name, val, demand, tier in extracted_skins:
-                    if skin_name and val is not None:
-                        c.execute("SELECT voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+                for skin_name, v_min, v_max, demand, tier in extracted_skins:
+                    if skin_name and v_min is not None:
+                        c.execute("SELECT voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
                         existing = c.fetchone()
-                        voted_val = existing[0] if existing else val
+                        v_min_voted = existing[0] if existing and existing[0] is not None else v_min
+                        v_max_voted = existing[1] if existing and existing[1] is not None else v_max
                         today = datetime.date.today().strftime("%Y-%m-%d")
-                        c.execute("REPLACE INTO skins (guild_id, name, set_val, voted_val, demand, category) VALUES (?, ?, ?, ?, ?, ?)",
-                                  (eff_id, skin_name, val, voted_val, demand, tier))
-                        c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)",
-                                  (eff_id, skin_name, val, voted_val, today))
+                        c.execute("REPLACE INTO skins (guild_id, name, set_min, set_max, voted_min, voted_max, demand, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                  (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, demand, tier))
+                        c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                  (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, today))
                 conn.commit()
                 await update_valuelist_board(message.guild)
 
                 formatted_lines = []
-                for skin_name, val, demand, tier in extracted_skins:
-                    formatted_lines.extend([skin_name.title(), str(val), demand, tier])
+                for skin_name, v_min, v_max, demand, tier in extracted_skins:
+                    val_str = f"{int(v_min) if v_min.is_integer() else v_min} - {int(v_max) if v_max.is_integer() else v_max}" if v_min != v_max else str(int(v_min) if v_min.is_integer() else v_min)
+                    formatted_lines.extend([skin_name.title(), val_str, demand, tier])
                 bot_message_text = "\n".join(formatted_lines)
 
                 try:
@@ -516,7 +560,7 @@ async def update_lf_board(guild: discord.Guild):
 
 async def update_valuelist_board(guild: discord.Guild):
     eff_id = get_effective_guild_id(guild.id, "ValueList")
-    c.execute("SELECT name, set_val, voted_val, demand, category FROM skins WHERE guild_id = ? ORDER BY voted_val DESC", (eff_id,))
+    c.execute("SELECT name, set_min, set_max, voted_min, voted_max, demand, category FROM skins WHERE guild_id = ? ORDER BY voted_max DESC", (eff_id,))
     skins = c.fetchall()
     
     c.execute("SELECT channel_id, message_ids FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
@@ -558,13 +602,14 @@ async def update_valuelist_board(guild: discord.Guild):
 
     # Group skins by category
     categories = {}
-    for name, set_val, voted_val, demand, cat in skins:
+    for name, s_min, s_max, v_min, v_max, demand, cat in skins:
         cat_name = cat if cat else "Uncategorized"
         if cat_name not in categories:
             categories[cat_name] = []
-        categories[cat_name].append(f"**{name.title()}** — Voted: `{voted_val}` | Set: `{set_val}` | Demand: `{demand}`")
+        voted_str = format_value_display(v_min, v_max)
+        set_str = format_value_display(s_min, s_max)
+        categories[cat_name].append(f"**{name.title()}** — Voted: {voted_str} | Set: {set_str} | Demand: `{demand}`")
 
-    # Fetch custom category ordering (lower position number = printed earlier/bottom-most, higher position = printed later/top-most)
     c.execute("SELECT category, position FROM category_order WHERE guild_id = ?", (eff_id,))
     order_map = {row[0]: row[1] for row in c.fetchall()}
 
@@ -572,12 +617,10 @@ async def update_valuelist_board(guild: discord.Guild):
         cat_name = item[0]
         if cat_name in order_map:
             return order_map[cat_name]
-        return 999  # default fallback for unconfigured categories
+        return 999
 
-    # Sort categories ascending by position value (lowest position first)
     sorted_categories = sorted(categories.items(), key=get_category_sort_key)
 
-    # Build multi-embed / multi-message chunks respecting Discord 6000-char / 25-field limits
     embeds = []
     current_embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
     current_char_count = len(current_embed.title) + 50
@@ -664,35 +707,35 @@ async def periodic_lf_board_update():
         if is_guild_licensed(guild_obj.id):
             await update_lf_board(guild_obj)
 
-# --- VIEWS ---
+# --- VIEWS & POLLS ---
 class SingleSkinVoteView(discord.ui.View):
     def __init__(self, skin_name: str, direction: str, ends_at: datetime.datetime):
         super().__init__(timeout=None)
         self.skin_name = skin_name
         self.direction = direction
         self.ends_at = ends_at
-        self.voted_users = set()
-
-    def check_expired(self) -> bool:
-        return datetime.datetime.now() > self.ends_at
 
     @discord.ui.button(label="Yes", style=discord.ButtonStyle.green, custom_id="vote_yes")
     async def yes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_guild_licensed(interaction.guild.id):
             await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
-        if self.check_expired():
+        if datetime.datetime.now() > self.ends_at:
             await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
             return
-        self.voted_users.add(interaction.user.id)
-        await interaction.response.send_message("✅ Vote recorded!", ephemeral=True)
+        delta = 1.0 if self.direction == "Rise" else -1.0
+        update_skin_value_delta(interaction.guild.id, self.skin_name, delta)
+        await update_valuelist_board(interaction.guild)
+        await interaction.response.send_message("✅ Vote recorded and value adjusted!", ephemeral=True)
 
     @discord.ui.button(label="Same", style=discord.ButtonStyle.secondary, custom_id="vote_same")
     async def same_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_guild_licensed(interaction.guild.id):
             await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
-        self.voted_users.add(interaction.user.id)
+        if datetime.datetime.now() > self.ends_at:
+            await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
+            return
         await interaction.response.send_message("✅ Vote recorded as Neutral.", ephemeral=True)
 
     @discord.ui.button(label="No", style=discord.ButtonStyle.red, custom_id="vote_no")
@@ -700,8 +743,29 @@ class SingleSkinVoteView(discord.ui.View):
         if not is_guild_licensed(interaction.guild.id):
             await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
-        self.voted_users.add(interaction.user.id)
-        await interaction.response.send_message("✅ Vote recorded!", ephemeral=True)
+        if datetime.datetime.now() > self.ends_at:
+            await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
+            return
+        delta = -1.0 if self.direction == "Rise" else 1.0
+        update_skin_value_delta(interaction.guild.id, self.skin_name, delta)
+        await update_valuelist_board(interaction.guild)
+        await interaction.response.send_message("✅ Vote recorded and value adjusted!", ephemeral=True)
+
+def update_skin_value_delta(guild_id: int, skin_name: str, delta: float):
+    eff_id = get_effective_guild_id(guild_id, "VotedValue")
+    if eff_id == guild_id:
+        eff_id = get_effective_guild_id(guild_id, "ValueList")
+    c.execute("SELECT set_min, set_max, voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+    row = c.fetchone()
+    if not row:
+        return
+    s_min, s_max, old_min, old_max = row
+    new_min = max(0.1, round(old_min + delta, 2))
+    new_max = max(0.1, round(old_max + delta, 2))
+    today = datetime.date.today().strftime("%Y-%m-%d")
+    c.execute("UPDATE skins SET voted_min = ?, voted_max = ? WHERE guild_id = ? AND name = ?", (new_min, new_max, eff_id, skin_name))
+    c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)", (eff_id, skin_name, s_min, s_max, new_min, new_max, today))
+    conn.commit()
 
 class CompareSelect(discord.ui.Select):
     def __init__(self, skin1: str, skin2: str, parent_view):
@@ -1086,7 +1150,7 @@ async def help_cmd(interaction: discord.Interaction):
     embed.add_field(
         name="📊 Values & Market",
         value=(
-            "`/value [skin]` — Check a skin's values, demand, and history graph.\n"
+            "`/value [skin]` — Check a skin's value range, demand, and dual-line history graph.\n"
             "`/vupdate` — Scan reference channel to sync values and prune unlisted items (`ValueEdits`).\n"
             "`/orderset [categories]` — Set category order left-to-right (bottom-to-top) (`ValueEdits`).\n"
             "`/valuereference` — Set the reference channel (`ValueEdits`).\n"
@@ -1146,9 +1210,9 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Updated `/orderset` to allow listing categories comma-separated (left to right = bottom to top).\n"
-            "• Added multi-message sequence support for value lists exceeding 6,000 characters.\n"
-            "• Implemented safe embed character budget limits (max 5,800 chars per message)."
+            "• Added support for value ranges (e.g. `100 - 150`) across tracking, voting, and trade calculations.\n"
+            "• Value votes and adjustments now scale both minimum and maximum bounds equally.\n"
+            "• History graphs (`/value`) now display dual lines showing low and high value ranges over time."
         ),
         color=discord.Color.green()
     )
@@ -1267,8 +1331,6 @@ async def orderset(interaction: discord.Interaction, categories: str):
         return
 
     eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
-    
-    # Parse input list separated by commas
     input_cats = [c_name.strip().title() for c_name in categories.split(",") if c_name.strip()]
     if not input_cats:
         await interaction.response.send_message("❌ Please provide at least one category name.", ephemeral=True)
@@ -1277,14 +1339,10 @@ async def orderset(interaction: discord.Interaction, categories: str):
     c.execute("SELECT DISTINCT category FROM skins WHERE guild_id = ?", (eff_id,))
     all_db_cats = {r[0] if r[0] else "Uncategorized" for r in c.fetchall()}
 
-    # Assign positions based on user input order (left-to-right becomes bottom-to-top)
-    # Lower position number = printed earlier (bottom-most)
     c.execute("DELETE FROM category_order WHERE guild_id = ?", (eff_id,))
-    
     for idx, cat_name in enumerate(input_cats):
         c.execute("REPLACE INTO category_order (guild_id, category, position) VALUES (?, ?, ?)", (eff_id, cat_name, idx))
     
-    # Include any missing existing categories at the top/end automatically
     max_idx = len(input_cats)
     for cat_name in all_db_cats:
         if cat_name not in input_cats:
@@ -1292,54 +1350,8 @@ async def orderset(interaction: discord.Interaction, categories: str):
             max_idx += 1
 
     conn.commit()
-
     await update_valuelist_board(interaction.guild)
     await interaction.response.send_message(f"✅ Value list category order successfully updated!\n**Bottom to Top order:** `{' > '.join(input_cats)}`", ephemeral=True)
-
-@bot.tree.command(name="tsubchannelsetpub", description="Set the public channel for community trade submission voting")
-async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"):
-        return
-    c.execute("SELECT priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
-    row = c.fetchone()
-    priv_id = row[0] if row else None
-    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, channel.id, priv_id))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Public trade voting channel set to {channel.mention}.", ephemeral=True)
-
-@bot.tree.command(name="tsubchannelsetpriv", description="Set the private staff review channel for trade submissions")
-async def tsubchannelsetpriv(interaction: discord.Interaction, channel: discord.TextChannel):
-    if not await check_access_predicate(interaction, "ChannelSet"):
-        return
-    c.execute("SELECT pub_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
-    row = c.fetchone()
-    pub_id = row[0] if row else None
-    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, pub_id, channel.id))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Private review channel set to {channel.mention}.", ephemeral=True)
-
-@bot.tree.command(name="tradeimpactroleadd", description="Add trade impact role")
-async def tradeimpactroleadd(interaction: discord.Interaction, role: discord.Role, percentage: float):
-    if not await check_access_predicate(interaction, "ChannelSet"):
-        return
-    c.execute("REPLACE INTO role_impacts (guild_id, role_id, impact_value) VALUES (?, ?, ?)", (interaction.guild.id, role.id, percentage))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Set vote impact for {role.mention} to `{percentage}`.", ephemeral=True)
-
-@bot.tree.command(name="tradeimpactroleview", description="View trade impact roles")
-async def tradeimpactroleview(interaction: discord.Interaction):
-    if not await check_license_predicate(interaction):
-        return
-    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (interaction.guild.id,))
-    rows = c.fetchall()
-    if not rows:
-        await interaction.response.send_message("ℹ️ No custom vote impact roles configured.", ephemeral=True)
-        return
-    lines = []
-    for r_id, val in rows:
-        r_obj = interaction.guild.get_role(r_id)
-        lines.append(f"• {r_obj.mention if r_obj else r_id}: `{val}`")
-    await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 # --- POLL & VALUE COMMANDS ---
 @bot.tree.command(name="votecreate", description="Create a rise/fall value poll for a skin")
@@ -1369,20 +1381,22 @@ async def votecreate(interaction: discord.Interaction, skin: str, direction: str
         return
 
     eff_val_guild = get_effective_guild_id(interaction.guild.id, "ValueList")
-    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, resolved_skin))
+    c.execute("SELECT set_min, set_max, voted_min, voted_max, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, resolved_skin))
     skin_row = c.fetchone()
     if not skin_row:
         await interaction.response.send_message(f"❌ Skin **{skin}** not found in the value list.", ephemeral=True)
         return
 
-    set_val, voted_val, demand = skin_row
+    s_min, s_max, v_min, v_max, demand = skin_row
+    set_str = format_value_display(s_min, s_max)
+    voted_str = format_value_display(v_min, v_max)
     ends_at = datetime.datetime.now() + datetime.timedelta(hours=max(1, duration_hours))
 
     embed = discord.Embed(
         title=f"🗳️ Value Poll: Should {resolved_skin.title()} {direction}?",
         description=(
-            f"🛡️ **Set Value:** `{set_val}`\n"
-            f"🗳️ **Current Voted Value:** `{voted_val}`\n"
+            f"🛡️ **Set Value:** {set_str}\n"
+            f"🗳️ **Current Voted Value:** {voted_str}\n"
             f"📊 **Demand:** `{demand}`\n\n"
             f"⏰ **Ends:** <t:{int(ends_at.timestamp())}:R>"
         ),
@@ -1420,9 +1434,9 @@ async def comparevotecreate(interaction: discord.Interaction, skin1: str, skin2:
         return
 
     eff_val_guild = get_effective_guild_id(interaction.guild.id, "ValueList")
-    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, res1))
+    c.execute("SELECT set_min, set_max, voted_min, voted_max, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, res1))
     s1_row = c.fetchone()
-    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, res2))
+    c.execute("SELECT set_min, set_max, voted_min, voted_max, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_val_guild, res2))
     s2_row = c.fetchone()
     if not s1_row or not s2_row:
         await interaction.response.send_message("❌ One or both skins were not found in the value list.", ephemeral=True)
@@ -1434,8 +1448,8 @@ async def comparevotecreate(interaction: discord.Interaction, skin1: str, skin2:
         description=f"Vote on which skin holds higher value right now.\n⏰ **Ends:** <t:{int(ends_at.timestamp())}:R>",
         color=discord.Color.blurple()
     )
-    embed.add_field(name=res1.title(), value=f"Set: `{s1_row[0]}` | Voted: `{s1_row[1]}` | Demand: `{s1_row[2]}`", inline=True)
-    embed.add_field(name=res2.title(), value=f"Set: `{s2_row[0]}` | Voted: `{s2_row[1]}` | Demand: `{s2_row[2]}`", inline=True)
+    embed.add_field(name=res1.title(), value=f"Set: {format_value_display(s1_row[0], s1_row[1])} | Voted: {format_value_display(s1_row[2], s1_row[3])} | Demand: `{s1_row[4]}`", inline=True)
+    embed.add_field(name=res2.title(), value=f"Set: {format_value_display(s2_row[0], s2_row[1])} | Voted: {format_value_display(s2_row[2], s2_row[3])} | Demand: `{s2_row[4]}`", inline=True)
 
     view = CompareSkinVoteView(skin1=res1, skin2=res2, ends_at=ends_at)
     try:
@@ -1458,7 +1472,7 @@ async def resend(interaction: discord.Interaction, messageid: str):
     except Exception as e:
         await interaction.response.send_message(f"❌ Failed to resend message: `{e}`", ephemeral=True)
 
-@bot.tree.command(name="clearvotevalue", description="Reset a skin's voted value back to its set value")
+@bot.tree.command(name="clearvotevalue", description="Reset a skin's voted value range back to its set value range")
 async def clearvotevalue(interaction: discord.Interaction, skin: str):
     if not await check_access_predicate(interaction, "ClearVoteValue"):
         return
@@ -1472,22 +1486,22 @@ async def clearvotevalue(interaction: discord.Interaction, skin: str):
         await interaction.response.send_message(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous_list)}?", ephemeral=True)
         return
 
-    c.execute("SELECT set_val, voted_val FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
+    c.execute("SELECT set_min, set_max, voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
     row = c.fetchone()
     if not row:
         await interaction.response.send_message(f"❌ Skin **{skin}** not found.", ephemeral=True)
         return
 
-    set_val, old_voted = row
+    s_min, s_max, old_min, old_max = row
     today = datetime.date.today().strftime("%Y-%m-%d")
 
-    c.execute("UPDATE skins SET voted_val = ? WHERE guild_id = ? AND name = ?", (set_val, eff_id, resolved_skin))
-    c.execute("INSERT INTO history (guild_id, name, set_val, voted_val, date) VALUES (?, ?, ?, ?, ?)", (eff_id, resolved_skin, set_val, set_val, today))
+    c.execute("UPDATE skins SET voted_min = ?, voted_max = ? WHERE guild_id = ? AND name = ?", (s_min, s_max, eff_id, resolved_skin))
+    c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)", (eff_id, resolved_skin, s_min, s_max, s_min, s_max, today))
     conn.commit()
 
     await update_valuelist_board(interaction.guild)
     await interaction.response.send_message(
-        f"✅ Reset **{resolved_skin.title()}** voted value from `{old_voted}` back to its set value of `{set_val}`.",
+        f"✅ Reset **{resolved_skin.title()}** voted value range back to its set value range ({format_value_display(s_min, s_max)}).",
         ephemeral=True
     )
 
@@ -1509,7 +1523,7 @@ async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
     conn.commit()
     await interaction.response.send_message(f"✅ Added alias `{clean_alias}` for **{resolved_skin.title()}**.", ephemeral=True)
 
-@bot.tree.command(name="value", description="Check skin value, demand, and historical graph")
+@bot.tree.command(name="value", description="Check skin value range, demand, and dual-line historical graph")
 async def value(interaction: discord.Interaction, skin: str):
     await interaction.response.defer(ephemeral=True)
 
@@ -1521,33 +1535,37 @@ async def value(interaction: discord.Interaction, skin: str):
         await interaction.followup.send(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous_list)}?", ephemeral=True)
         return
     
-    c.execute("SELECT set_val, voted_val, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
+    c.execute("SELECT set_min, set_max, voted_min, voted_max, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
     row = c.fetchone()
     if not row:
         await interaction.followup.send(f"❌ Skin **{skin}** not found.", ephemeral=True)
         return
     
-    set_val, voted_val, demand = row
+    s_min, s_max, v_min, v_max, demand = row
 
-    c.execute("SELECT date, set_val, voted_val FROM history WHERE guild_id = ? AND name = ? ORDER BY date ASC", (eff_id, resolved_skin))
+    c.execute("SELECT date, set_min, set_max, voted_min, voted_max FROM history WHERE guild_id = ? AND name = ? ORDER BY date ASC", (eff_id, resolved_skin))
     history_rows = c.fetchall()
 
     file = None
     if history_rows:
         dates = [r[0] for r in history_rows]
-        set_values = [r[1] for r in history_rows]
-        voted_values = [r[2] for r in history_rows]
+        set_mins = [r[1] if r[1] is not None else 0.0 for r in history_rows]
+        set_maxs = [r[2] if r[2] is not None else set_mins[i] for i, r in enumerate(history_rows)]
+        voted_mins = [r[3] if r[3] is not None else 0.0 for r in history_rows]
+        voted_maxs = [r[4] if r[4] is not None else voted_mins[i] for i, r in enumerate(history_rows)]
 
         plt.figure(figsize=(6, 3))
-        plt.plot(dates, set_values, marker='o', color='#ed4245', linewidth=2, label='Set Value')
-        plt.plot(dates, voted_values, marker='s', color='#5865F2', linewidth=2, label='Voted Value')
+        plt.plot(dates, set_mins, marker='o', color='#ed4245', linestyle='--', linewidth=1.5, label='Set Min')
+        plt.plot(dates, set_maxs, marker='o', color='#ed4245', linewidth=2, label='Set Max')
+        plt.plot(dates, voted_mins, marker='s', color='#5865F2', linestyle='--', linewidth=1.5, label='Voted Min')
+        plt.plot(dates, voted_maxs, marker='s', color='#5865F2', linewidth=2, label='Voted Max')
         
-        plt.title(f"{resolved_skin.title()} Value History", color='white')
+        plt.title(f"{resolved_skin.title()} Dual-Line Value History", color='white')
         plt.xlabel("Date", color='white')
         plt.ylabel("Value", color='white')
         plt.xticks(rotation=45, color='white')
         plt.yticks(color='white')
-        plt.legend(facecolor='#2f3136', edgecolor='none', labelcolor='white')
+        plt.legend(facecolor='#2f3136', edgecolor='none', labelcolor='white', fontsize=8)
         plt.gca().set_facecolor('#2f3136')
         plt.gcf().patch.set_facecolor('#2f3136')
         plt.tight_layout()
@@ -1559,8 +1577,8 @@ async def value(interaction: discord.Interaction, skin: str):
         file = discord.File(buf, filename="value_history.png")
 
     embed = discord.Embed(title=f"🦖 {resolved_skin.title()} Market Stats", color=discord.Color.blurple())
-    embed.add_field(name="🛡️ Set Value", value=f"`{set_val}`", inline=True)
-    embed.add_field(name="🗳️ Voted Value", value=f"`{voted_val}`", inline=True)
+    embed.add_field(name="🛡️ Set Value", value=format_value_display(s_min, s_max), inline=True)
+    embed.add_field(name="🗳️ Voted Value", value=format_value_display(v_min, v_max), inline=True)
     embed.add_field(name="📊 Demand", value=f"`{demand}`", inline=True)
 
     if file:
@@ -1600,12 +1618,12 @@ async def wfl(interaction: discord.Interaction, my: str, their: str):
     )
     embed.add_field(
         name="🟢 My Offer",
-        value=f"{my}\n───────────────\n🛡️ Set: `{my_set}` | 🗳️ Voted: `{my_voted}` | 📊 Demand: `{my_dem}`",
+        value=f"{my}\n───────────────\n🛡️ Set: {my_set} | 🗳️ Voted: {my_voted} | 📊 Demand: `{my_dem}`",
         inline=False
     )
     embed.add_field(
         name="🔵 Their Offer",
-        value=f"{their}\n───────────────\n🛡️ Set: `{th_set}` | 🗳️ Voted: `{th_voted}` | 📊 Demand: `{th_dem}`",
+        value=f"{their}\n───────────────\n🛡️ Set: {th_set} | 🗳️ Voted: {th_voted} | 📊 Demand: `{th_dem}`",
         inline=False
     )
 
