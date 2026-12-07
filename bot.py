@@ -7,6 +7,7 @@ import datetime
 import asyncio
 import aiohttp
 import secrets
+import random
 import matplotlib.pyplot as plt
 import discord
 from discord import app_commands
@@ -18,10 +19,10 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 123456789012345678
+BOT_OWNER_ID = 1485768250963787911
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "W-4.3"
+BOT_VERSION = "SPEAKEASY-4.6"
 LAST_UPDATE_DATE = "2026-12-06"
 
 intents = discord.Intents.default()
@@ -170,14 +171,12 @@ def get_effective_guild_id(guild_id: int, feature_type: str) -> int:
     return row[0] if row else guild_id
 
 def has_vote_role(guild: discord.Guild, member: discord.Member) -> tuple[bool, int | None]:
-    """Checks if a member has the configured vote role (respecting linked ValuePolls guilds)."""
     if not guild or not member:
         return False, None
     eff_guild_id = get_effective_guild_id(guild.id, "ValuePolls")
     c.execute("SELECT role_id FROM vote_role_settings WHERE guild_id = ?", (eff_guild_id,))
     row = c.fetchone()
     if not row or not row[0]:
-        # No vote role configured -> voting is open to everyone
         return True, None
     required_role_id = row[0]
     if member.id == guild.owner_id:
@@ -187,7 +186,6 @@ def has_vote_role(guild: discord.Guild, member: discord.Member) -> tuple[bool, i
     return False, required_role_id
 
 def get_member_vote_weight(guild: discord.Guild, member: discord.Member) -> float:
-    """Calculates vote impact multiplier based on configured role_impacts."""
     if not guild or not member:
         return 1.0
     role_ids = [r.id for r in member.roles]
@@ -201,7 +199,6 @@ def get_member_vote_weight(guild: discord.Guild, member: discord.Member) -> floa
     return 1.0
 
 def parse_value_input(val_input: str) -> tuple[float, float]:
-    """Parses single number or two numbers separated by a dash into (min, max)."""
     clean_str = str(val_input).strip().replace(",", "")
     if "-" in clean_str:
         parts = clean_str.split("-", 1)
@@ -218,7 +215,6 @@ def parse_value_input(val_input: str) -> tuple[float, float]:
         return (0.0, 0.0)
 
 def format_value_display(min_val: float, max_val: float) -> str:
-    """Formats min and max numbers nicely for embeds."""
     if min_val == max_val:
         return f"`{min_val}`"
     return f"`{min_val} - {max_val}`"
@@ -515,12 +511,174 @@ class ReferenceMessageView(discord.ui.View):
         await update_valuelist_board(interaction.guild)
         await interaction.response.send_message("🗑️ Reference entry deleted and skins removed.", ephemeral=True)
 
+# --- BOT OWNER CONVERSATIONAL MODERATION POOLS ---
+owner_listening_windows = {}
+
+INTRO_RESPONSES = [
+    "yeah?", "what", "huh", "que?", "si?", "sir?", "what u want", "wsp",
+    "yo", "sup", "talk to me", "what's up?", "yeah, what's good?", "you called?",
+    "present", "listening", "go ahead", "i'm here", "shoot", "what do you need?",
+    "hm?", "yes?", "reporting for duty", "what's on your mind?", "talk to your bot",
+    "ready when you are", "whatcha need?", "i'm listening", "state your business", "need something?"
+]
+
+COMPLETION_RESPONSES = [
+    "done", "all done", "completed", "executed", "say less", "on it", "ok", "bet",
+    "alright", "gotchu", "got it", "handled", "consider it done", "easy",
+    "working on it... boom, done", "locked in", "piece of cake", "sorted", "finished",
+    "took care of it", "ready", "executed successfully", "you got it", "that's done",
+    "moving on", "clean and crisp", "delivered", "mission accomplished", "wrapped up", "all set"
+]
+
+class ModConfirmView(discord.ui.View):
+    def __init__(self, action: str, target: discord.Member, duration_mins: int = 10):
+        super().__init__(timeout=60)
+        self.action = action
+        self.target = target
+        self.duration_mins = duration_mins
+
+    @discord.ui.button(label="YES", style=discord.ButtonStyle.green)
+    async def confirm_yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != BOT_OWNER_ID:
+            await interaction.response.send_message("❌ Not for you.", ephemeral=True)
+            return
+
+        try:
+            if self.action == "mute":
+                until = discord.utils.utcnow() + datetime.timedelta(minutes=self.duration_mins)
+                await self.target.timeout(until, reason=f"Muted by Bot Owner ({interaction.user})")
+                msg_text = random.choice(COMPLETION_RESPONSES)
+                await interaction.response.edit_message(
+                    content=f"✅ {msg_text} (Muted {self.target.mention} for {self.duration_mins}m)",
+                    view=None
+                )
+            elif self.action == "kick":
+                await self.target.kick(reason=f"Kicked by Bot Owner ({interaction.user})")
+                msg_text = random.choice(COMPLETION_RESPONSES)
+                await interaction.response.edit_message(
+                    content=f"✅ {msg_text} (Kicked {self.target.mention})",
+                    view=None
+                )
+            elif self.action == "ban":
+                await self.target.ban(reason=f"Banned by Bot Owner ({interaction.user})", delete_message_days=0)
+                msg_text = random.choice(COMPLETION_RESPONSES)
+                await interaction.response.edit_message(
+                    content=f"✅ {msg_text} (Banned {self.target.mention})",
+                    view=None
+                )
+        except discord.Forbidden:
+            await interaction.response.edit_message(
+                content=f"❌ I lack permissions or role hierarchy to {self.action} {self.target.mention}.",
+                view=None
+            )
+        except Exception as e:
+            await interaction.response.edit_message(
+                content=f"❌ Failed to {self.action} {self.target.mention}: `{e}`",
+                view=None
+            )
+
+    @discord.ui.button(label="NO", style=discord.ButtonStyle.red)
+    async def confirm_no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != BOT_OWNER_ID:
+            await interaction.response.send_message("❌ Not for you.", ephemeral=True)
+            return
+        await interaction.response.edit_message(content="❌ Action cancelled.", view=None)
+
+
+class ModTriggerView(discord.ui.View):
+    def __init__(self, action: str, target: discord.Member, duration_mins: int = 10):
+        super().__init__(timeout=60)
+        self.action = action
+        self.target = target
+        self.duration_mins = duration_mins
+
+    @discord.ui.button(label="Confirm Action", style=discord.ButtonStyle.secondary)
+    async def open_ephemeral_confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != BOT_OWNER_ID:
+            await interaction.response.send_message("❌ Only the bot owner can use this.", ephemeral=True)
+            return
+
+        button.disabled = True
+        await interaction.message.edit(view=self)
+
+        label_extra = f" ({self.duration_mins}m)" if self.action == "mute" else ""
+        confirm_view = ModConfirmView(self.action, self.target, self.duration_mins)
+        await interaction.response.send_message(
+            content=f"Confirm **{self.action}{label_extra}** on {self.target.mention}?",
+            view=confirm_view,
+            ephemeral=True
+        )
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         await bot.process_commands(message)
         return
 
+    # --- 1. BOT OWNER CONVERSATIONAL MODERATION ---
+    if message.author.id == BOT_OWNER_ID:
+        win_key = (message.guild.id, message.channel.id)
+        lower_content = message.content.lower()
+
+        if win_key in owner_listening_windows:
+            if datetime.datetime.now() <= owner_listening_windows[win_key]:
+                action = None
+                if re.search(r'\bmute\b', lower_content):
+                    action = "mute"
+                elif re.search(r'\bkick\b', lower_content):
+                    action = "kick"
+                elif re.search(r'\bban\b', lower_content):
+                    action = "ban"
+
+                if action:
+                    del owner_listening_windows[win_key]
+                    target_member = None
+
+                    if message.reference and message.reference.message_id:
+                        try:
+                            replied_msg = message.reference.resolved
+                            if not isinstance(replied_msg, discord.Message):
+                                replied_msg = await message.channel.fetch_message(message.reference.message_id)
+                            if replied_msg and isinstance(replied_msg.author, discord.Member):
+                                target_member = replied_msg.author
+                        except Exception:
+                            pass
+
+                    if not target_member and message.mentions:
+                        target_member = message.mentions[0]
+
+                    if not target_member:
+                        await message.channel.send("who? reply to their message or ping em")
+                        await bot.process_commands(message)
+                        return
+
+                    if target_member.id == BOT_OWNER_ID or target_member.bot:
+                        await message.channel.send("nah i ain't doing that")
+                        await bot.process_commands(message)
+                        return
+
+                    duration_mins = 10
+                    if action == "mute":
+                        dur_match = re.search(r'\b(\d+)\s*(m|min|mins|minutes)?\b', lower_content)
+                        if dur_match:
+                            duration_mins = max(1, min(40320, int(dur_match.group(1))))
+
+                    trigger_view = ModTriggerView(action, target_member, duration_mins)
+                    comp_text = random.choice(COMPLETION_RESPONSES)
+                    await message.channel.send(comp_text, view=trigger_view)
+                    await bot.process_commands(message)
+                    return
+            else:
+                del owner_listening_windows[win_key]
+
+        if re.search(r'\bvalu\b', lower_content):
+            owner_listening_windows[win_key] = datetime.datetime.now() + datetime.timedelta(seconds=30)
+            intro_text = random.choice(INTRO_RESPONSES)
+            await message.channel.send(intro_text)
+            await bot.process_commands(message)
+            return
+
+    # --- 2. VALUE REFERENCE CHANNEL LISTENER ---
     c.execute("SELECT channel_id FROM valuereference_settings WHERE guild_id = ?", (message.guild.id,))
     row = c.fetchone()
     if row and row[0] == message.channel.id:
@@ -1308,9 +1466,9 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Added Looking For (`/lfcreate`) limiters: up to **3 active posts** per user at a time, with a maximum duration of **12 hours (720 minutes)**.\n"
-            "• Fixed `/setvoterole` enforcement across value polls, comparison polls, and trade submissions.\n"
-            "• Integrated role vote weight multipliers (`role_impacts`) into poll outcomes."
+            "• Added randomized conversational variety for bot owner moderation triggers and confirmations.\n"
+            "• Integrated private ephemeral confirmation views for mutes, kicks, and bans.\n"
+            "• All standard commands, limiters, and range voting remain fully audited and active."
         ),
         color=discord.Color.green()
     )
@@ -1952,12 +2110,10 @@ async def lfcreate(interaction: discord.Interaction, have: str, looking: str, du
         await interaction.response.send_message("❌ No L/F channel set! Ask an admin to run `/lfchannelset` first.", ephemeral=True)
         return
 
-    # Purge expired listings before checking active count
     now_str = datetime.datetime.now().isoformat()
     c.execute("DELETE FROM lf_listings WHERE guild_id = ? AND expires_at IS NOT NULL AND expires_at < ?", (eff_id, now_str))
     conn.commit()
 
-    # Enforce max 3 active posts per user
     c.execute("SELECT COUNT(*) FROM lf_listings WHERE guild_id = ? AND user_id = ?", (eff_id, interaction.user.id))
     active_count = c.fetchone()[0]
     if active_count >= 3:
@@ -1967,7 +2123,6 @@ async def lfcreate(interaction: discord.Interaction, have: str, looking: str, du
         )
         return
 
-    # Enforce max 12 hours (720 minutes)
     if duration_minutes > 720:
         await interaction.response.send_message(
             "❌ Maximum duration for an L/F listing is **12 hours (720 minutes)**.",
