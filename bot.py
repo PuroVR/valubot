@@ -22,13 +22,14 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BOT_OWNER_ID = 1485768250963787911
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "SPEAKEASY-4.6"
+BOT_VERSION = "SPEAKEASY-4.7"
 LAST_UPDATE_DATE = "2026-12-06"
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.guilds = True
 intents.members = True
+intents.bans = True
 
 class ValUBot(commands.Bot):
     def __init__(self):
@@ -511,8 +512,39 @@ class ReferenceMessageView(discord.ui.View):
         await update_valuelist_board(interaction.guild)
         await interaction.response.send_message("🗑️ Reference entry deleted and skins removed.", ephemeral=True)
 
-# --- BOT OWNER CONVERSATIONAL MODERATION POOLS ---
+# --- BOT OWNER & NON-OWNER CONVERSATIONAL MODERATION POOLS ---
 owner_listening_windows = {}
+non_owner_listening_windows = {}
+
+# Load system dictionary if available on Linux/Mac host, otherwise use fallback
+SYSTEM_WORDS = []
+if os.path.exists("/usr/share/dict/words"):
+    try:
+        with open("/usr/share/dict/words", "r", encoding="utf-8") as f:
+            SYSTEM_WORDS = [w.strip().lower() for w in f if w.strip().isalpha() and 3 <= len(w.strip()) <= 12]
+    except Exception:
+        pass
+
+FALLBACK_WORDS = [
+    "photosynthesis", "spatula", "flibbertigibbet", "kumquat", "dodecahedron",
+    "bamboozled", "platypus", "toaster", "defenestrate", "onomatopoeia",
+    "kerfuffle", "waffle", "gargoyle", "shenanigans", "discombobulate",
+    "rutabaga", "persimmon", "brouhaha", "lollygag", "snickerdoodle"
+]
+
+async def get_random_english_word() -> str:
+    if SYSTEM_WORDS:
+        return random.choice(SYSTEM_WORDS)
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get("https://random-word-api.herokuapp.com/word", timeout=3) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data and isinstance(data, list):
+                        return data[0].lower()
+    except Exception:
+        pass
+    return random.choice(FALLBACK_WORDS)
 
 INTRO_RESPONSES = [
     "yeah?", "what", "huh", "que?", "si?", "sir?", "what u want", "wsp",
@@ -530,8 +562,13 @@ COMPLETION_RESPONSES = [
     "moving on", "clean and crisp", "delivered", "mission accomplished", "wrapped up", "all set"
 ]
 
+NVM_RESPONSES = [
+    "damn ok", "alr", "bro 💀", "smh", "this guy", "fine then", "ok whatever",
+    "whatever", "bet", "ghosted", "my bad", "guess not"
+]
+
 class ModConfirmView(discord.ui.View):
-    def __init__(self, action: str, target: discord.Member, duration_mins: int = 10):
+    def __init__(self, action: str, target: discord.Member | discord.User | str, duration_mins: int = 10):
         super().__init__(timeout=60)
         self.action = action
         self.target = target
@@ -544,36 +581,47 @@ class ModConfirmView(discord.ui.View):
             return
 
         try:
+            msg_text = random.choice(COMPLETION_RESPONSES)
             if self.action == "mute":
                 until = discord.utils.utcnow() + datetime.timedelta(minutes=self.duration_mins)
                 await self.target.timeout(until, reason=f"Muted by Bot Owner ({interaction.user})")
-                msg_text = random.choice(COMPLETION_RESPONSES)
                 await interaction.response.edit_message(
                     content=f"✅ {msg_text} (Muted {self.target.mention} for {self.duration_mins}m)",
                     view=None
                 )
+            elif self.action == "unmute":
+                await self.target.timeout(None, reason=f"Unmuted by Bot Owner ({interaction.user})")
+                await interaction.response.edit_message(
+                    content=f"✅ {msg_text} (Unmuted {self.target.mention})",
+                    view=None
+                )
             elif self.action == "kick":
                 await self.target.kick(reason=f"Kicked by Bot Owner ({interaction.user})")
-                msg_text = random.choice(COMPLETION_RESPONSES)
                 await interaction.response.edit_message(
                     content=f"✅ {msg_text} (Kicked {self.target.mention})",
                     view=None
                 )
             elif self.action == "ban":
                 await self.target.ban(reason=f"Banned by Bot Owner ({interaction.user})", delete_message_days=0)
-                msg_text = random.choice(COMPLETION_RESPONSES)
                 await interaction.response.edit_message(
                     content=f"✅ {msg_text} (Banned {self.target.mention})",
                     view=None
                 )
+            elif self.action == "unban":
+                await interaction.guild.unban(self.target, reason=f"Unbanned by Bot Owner ({interaction.user})")
+                name_str = getattr(self.target, "name", str(self.target))
+                await interaction.response.edit_message(
+                    content=f"✅ {msg_text} (Unbanned **{name_str}**)",
+                    view=None
+                )
         except discord.Forbidden:
             await interaction.response.edit_message(
-                content=f"❌ I lack permissions or role hierarchy to {self.action} {self.target.mention}.",
+                content=f"❌ I lack permissions or role hierarchy to execute {self.action}.",
                 view=None
             )
         except Exception as e:
             await interaction.response.edit_message(
-                content=f"❌ Failed to {self.action} {self.target.mention}: `{e}`",
+                content=f"❌ Failed to execute {self.action}: `{e}`",
                 view=None
             )
 
@@ -586,7 +634,7 @@ class ModConfirmView(discord.ui.View):
 
 
 class ModTriggerView(discord.ui.View):
-    def __init__(self, action: str, target: discord.Member, duration_mins: int = 10):
+    def __init__(self, action: str, target: discord.Member | discord.User | str, duration_mins: int = 10):
         super().__init__(timeout=60)
         self.action = action
         self.target = target
@@ -602,9 +650,10 @@ class ModTriggerView(discord.ui.View):
         await interaction.message.edit(view=self)
 
         label_extra = f" ({self.duration_mins}m)" if self.action == "mute" else ""
+        target_display = self.target.mention if isinstance(self.target, (discord.Member, discord.User)) else f"**{self.target}**"
         confirm_view = ModConfirmView(self.action, self.target, self.duration_mins)
         await interaction.response.send_message(
-            content=f"Confirm **{self.action}{label_extra}** on {self.target.mention}?",
+            content=f"Confirm **{self.action}{label_extra}** on {target_display}?",
             view=confirm_view,
             ephemeral=True
         )
@@ -620,48 +669,98 @@ async def on_message(message: discord.Message):
         win_key = (message.guild.id, message.channel.id)
         lower_content = message.content.lower()
 
+        # Check for nvm / nevermind
+        if re.search(r'\b(nvm|nevermind)\b', lower_content):
+            if win_key in owner_listening_windows:
+                del owner_listening_windows[win_key]
+            nvm_reply = random.choice(NVM_RESPONSES)
+            await message.channel.send(nvm_reply)
+            await bot.process_commands(message)
+            return
+
         if win_key in owner_listening_windows:
             if datetime.datetime.now() <= owner_listening_windows[win_key]:
                 action = None
-                if re.search(r'\bmute\b', lower_content):
+                if re.search(r'\bunban\b', lower_content):
+                    action = "unban"
+                elif re.search(r'\bban\b', lower_content):
+                    action = "ban"
+                elif re.search(r'\bunmute\b', lower_content):
+                    action = "unmute"
+                elif re.search(r'\bmute\b', lower_content):
                     action = "mute"
                 elif re.search(r'\bkick\b', lower_content):
                     action = "kick"
-                elif re.search(r'\bban\b', lower_content):
-                    action = "ban"
 
                 if action:
                     del owner_listening_windows[win_key]
                     target_member = None
 
-                    if message.reference and message.reference.message_id:
-                        try:
-                            replied_msg = message.reference.resolved
-                            if not isinstance(replied_msg, discord.Message):
-                                replied_msg = await message.channel.fetch_message(message.reference.message_id)
-                            if replied_msg and isinstance(replied_msg.author, discord.Member):
-                                target_member = replied_msg.author
-                        except Exception:
-                            pass
+                    if action == "unban":
+                        unban_query = None
+                        if message.mentions:
+                            unban_query = str(message.mentions[0].id)
+                        else:
+                            parts = message.content.split()
+                            for i, p in enumerate(parts):
+                                if p.lower() == "unban" and i + 1 < len(parts):
+                                    unban_query = " ".join(parts[i+1:]).strip()
+                                    break
+                            if not unban_query:
+                                unban_query = message.content.replace("unban", "").strip()
 
-                    if not target_member and message.mentions:
-                        target_member = message.mentions[0]
+                        if unban_query:
+                            try:
+                                bans = [entry async for entry in message.guild.bans()]
+                                for b in bans:
+                                    u = b.user
+                                    if str(u.id) == unban_query or unban_query.lower() in u.name.lower() or unban_query.lower() in str(u).lower():
+                                        target_member = u
+                                        break
+                            except Exception:
+                                pass
 
-                    if not target_member:
-                        await message.channel.send("who? reply to their message or ping em")
-                        await bot.process_commands(message)
-                        return
+                        if not target_member:
+                            await message.channel.send("couldn't find that banned user. provide exact username or user ID")
+                            await bot.process_commands(message)
+                            return
+                    else:
+                        if message.reference and message.reference.message_id:
+                            try:
+                                replied_msg = message.reference.resolved
+                                if not isinstance(replied_msg, discord.Message):
+                                    replied_msg = await message.channel.fetch_message(message.reference.message_id)
+                                if replied_msg and isinstance(replied_msg.author, discord.Member):
+                                    target_member = replied_msg.author
+                            except Exception:
+                                pass
 
-                    if target_member.id == BOT_OWNER_ID or target_member.bot:
-                        await message.channel.send("nah i ain't doing that")
-                        await bot.process_commands(message)
-                        return
+                        if not target_member and message.mentions:
+                            target_member = message.mentions[0]
+
+                        if not target_member:
+                            await message.channel.send("who? reply to their message or ping em")
+                            await bot.process_commands(message)
+                            return
+
+                        if target_member.id == BOT_OWNER_ID or target_member.bot:
+                            await message.channel.send("nah i ain't doing that")
+                            await bot.process_commands(message)
+                            return
 
                     duration_mins = 10
                     if action == "mute":
-                        dur_match = re.search(r'\b(\d+)\s*(m|min|mins|minutes)?\b', lower_content)
+                        dur_match = re.search(r'(?:for\s+)?(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\b', lower_content)
                         if dur_match:
-                            duration_mins = max(1, min(40320, int(dur_match.group(1))))
+                            val = int(dur_match.group(1))
+                            unit = dur_match.group(2).lower()
+                            if unit.startswith('h'):
+                                duration_mins = val * 60
+                            elif unit.startswith('d'):
+                                duration_mins = val * 1440
+                            else:
+                                duration_mins = val
+                            duration_mins = max(1, min(40320, duration_mins))
 
                     trigger_view = ModTriggerView(action, target_member, duration_mins)
                     comp_text = random.choice(COMPLETION_RESPONSES)
@@ -673,6 +772,26 @@ async def on_message(message: discord.Message):
 
         if re.search(r'\bvalu\b', lower_content):
             owner_listening_windows[win_key] = datetime.datetime.now() + datetime.timedelta(seconds=30)
+            intro_text = random.choice(INTRO_RESPONSES)
+            await message.channel.send(intro_text)
+            await bot.process_commands(message)
+            return
+
+    # --- 1.5 NON-OWNER TROLL INTERACTION ---
+    else:
+        non_owner_key = (message.guild.id, message.channel.id, message.author.id)
+        lower_content = message.content.lower()
+
+        if non_owner_key in non_owner_listening_windows:
+            expires_at = non_owner_listening_windows.pop(non_owner_key)
+            if datetime.datetime.now() <= expires_at:
+                random_word = await get_random_english_word()
+                await message.channel.send(random_word)
+                await bot.process_commands(message)
+                return
+
+        if re.search(r'\bvalu\b', lower_content):
+            non_owner_listening_windows[non_owner_key] = datetime.datetime.now() + datetime.timedelta(seconds=30)
             intro_text = random.choice(INTRO_RESPONSES)
             await message.channel.send(intro_text)
             await bot.process_commands(message)
@@ -1466,9 +1585,8 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Added randomized conversational variety for bot owner moderation triggers and confirmations.\n"
-            "• Integrated private ephemeral confirmation views for mutes, kicks, and bans.\n"
-            "• All standard commands, limiters, and range voting remain fully audited and active."
+            "• Added **Non-Owner Troll Interaction**: non-owners who talk to the bot get baited into an intro and then hit with a random English word.\n"
+            "• Fully updated with all conversational moderation features, durations, unbans, and unmutes."
         ),
         color=discord.Color.green()
     )
