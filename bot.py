@@ -21,8 +21,8 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "W-4.2"
-LAST_UPDATE_DATE = "2026-12-03"
+BOT_VERSION = "W-4.3"
+LAST_UPDATE_DATE = "2026-12-06"
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -168,6 +168,37 @@ def get_effective_guild_id(guild_id: int, feature_type: str) -> int:
     c.execute("SELECT source_guild_id FROM server_links WHERE target_guild_id = ? AND feature_type = ?", (guild_id, feature_type))
     row = c.fetchone()
     return row[0] if row else guild_id
+
+def has_vote_role(guild: discord.Guild, member: discord.Member) -> tuple[bool, int | None]:
+    """Checks if a member has the configured vote role (respecting linked ValuePolls guilds)."""
+    if not guild or not member:
+        return False, None
+    eff_guild_id = get_effective_guild_id(guild.id, "ValuePolls")
+    c.execute("SELECT role_id FROM vote_role_settings WHERE guild_id = ?", (eff_guild_id,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        # No vote role configured -> voting is open to everyone
+        return True, None
+    required_role_id = row[0]
+    if member.id == guild.owner_id:
+        return True, required_role_id
+    if any(r.id == required_role_id for r in member.roles):
+        return True, required_role_id
+    return False, required_role_id
+
+def get_member_vote_weight(guild: discord.Guild, member: discord.Member) -> float:
+    """Calculates vote impact multiplier based on configured role_impacts."""
+    if not guild or not member:
+        return 1.0
+    role_ids = [r.id for r in member.roles]
+    if not role_ids:
+        return 1.0
+    placeholders = ",".join("?" for _ in role_ids)
+    c.execute(f"SELECT MAX(impact_value) FROM role_impacts WHERE guild_id = ? AND role_id IN ({placeholders})", [guild.id] + role_ids)
+    row = c.fetchone()
+    if row and row[0] is not None:
+        return float(row[0])
+    return 1.0
 
 def parse_value_input(val_input: str) -> tuple[float, float]:
     """Parses single number or two numbers separated by a dash into (min, max)."""
@@ -600,7 +631,6 @@ async def update_valuelist_board(guild: discord.Guild):
             print(f"[ERROR] Updating value list board in {guild.name}: {e}")
         return
 
-    # Group skins by category
     categories = {}
     for name, s_min, s_max, v_min, v_max, demand, cat in skins:
         cat_name = cat if cat else "Uncategorized"
@@ -714,16 +744,26 @@ class SingleSkinVoteView(discord.ui.View):
         self.skin_name = skin_name
         self.direction = direction
         self.ends_at = ends_at
+        self.voted_users = set()
 
     @discord.ui.button(label="Yes", style=discord.ButtonStyle.green, custom_id="vote_yes")
     async def yes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_guild_licensed(interaction.guild.id):
             await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
+        allowed, req_role_id = has_vote_role(interaction.guild, interaction.user)
+        if not allowed:
+            await interaction.response.send_message(f"❌ You must have the <@&{req_role_id}> role to vote on polls.", ephemeral=True)
+            return
         if datetime.datetime.now() > self.ends_at:
             await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
             return
-        delta = 1.0 if self.direction == "Rise" else -1.0
+        if interaction.user.id in self.voted_users:
+            await interaction.response.send_message("❌ You have already voted on this poll.", ephemeral=True)
+            return
+        self.voted_users.add(interaction.user.id)
+        weight = get_member_vote_weight(interaction.guild, interaction.user)
+        delta = (1.0 if self.direction == "Rise" else -1.0) * weight
         update_skin_value_delta(interaction.guild.id, self.skin_name, delta)
         await update_valuelist_board(interaction.guild)
         await interaction.response.send_message("✅ Vote recorded and value adjusted!", ephemeral=True)
@@ -733,9 +773,17 @@ class SingleSkinVoteView(discord.ui.View):
         if not is_guild_licensed(interaction.guild.id):
             await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
+        allowed, req_role_id = has_vote_role(interaction.guild, interaction.user)
+        if not allowed:
+            await interaction.response.send_message(f"❌ You must have the <@&{req_role_id}> role to vote on polls.", ephemeral=True)
+            return
         if datetime.datetime.now() > self.ends_at:
             await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
             return
+        if interaction.user.id in self.voted_users:
+            await interaction.response.send_message("❌ You have already voted on this poll.", ephemeral=True)
+            return
+        self.voted_users.add(interaction.user.id)
         await interaction.response.send_message("✅ Vote recorded as Neutral.", ephemeral=True)
 
     @discord.ui.button(label="No", style=discord.ButtonStyle.red, custom_id="vote_no")
@@ -743,10 +791,19 @@ class SingleSkinVoteView(discord.ui.View):
         if not is_guild_licensed(interaction.guild.id):
             await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
             return
+        allowed, req_role_id = has_vote_role(interaction.guild, interaction.user)
+        if not allowed:
+            await interaction.response.send_message(f"❌ You must have the <@&{req_role_id}> role to vote on polls.", ephemeral=True)
+            return
         if datetime.datetime.now() > self.ends_at:
             await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
             return
-        delta = -1.0 if self.direction == "Rise" else 1.0
+        if interaction.user.id in self.voted_users:
+            await interaction.response.send_message("❌ You have already voted on this poll.", ephemeral=True)
+            return
+        self.voted_users.add(interaction.user.id)
+        weight = get_member_vote_weight(interaction.guild, interaction.user)
+        delta = (-1.0 if self.direction == "Rise" else 1.0) * weight
         update_skin_value_delta(interaction.guild.id, self.skin_name, delta)
         await update_valuelist_board(interaction.guild)
         await interaction.response.send_message("✅ Vote recorded and value adjusted!", ephemeral=True)
@@ -775,13 +832,30 @@ class CompareSelect(discord.ui.Select):
             discord.SelectOption(label="Both Values are Fine", value="both_fine")
         ]
         super().__init__(placeholder="Select which skin is worth more...", min_values=1, max_values=1, options=options, custom_id="compare_select")
+        self.parent_view = parent_view
 
     async def callback(self, interaction: discord.Interaction):
+        if not is_guild_licensed(interaction.guild.id):
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
+            return
+        allowed, req_role_id = has_vote_role(interaction.guild, interaction.user)
+        if not allowed:
+            await interaction.response.send_message(f"❌ You must have the <@&{req_role_id}> role to vote on polls.", ephemeral=True)
+            return
+        if datetime.datetime.now() > self.parent_view.ends_at:
+            await interaction.response.send_message("❌ This poll has expired.", ephemeral=True)
+            return
+        if interaction.user.id in self.parent_view.voted_users:
+            await interaction.response.send_message("❌ You have already voted on this poll.", ephemeral=True)
+            return
+        self.parent_view.voted_users.add(interaction.user.id)
         await interaction.response.send_message("✅ Comparison vote recorded!", ephemeral=True)
 
 class CompareSkinVoteView(discord.ui.View):
     def __init__(self, skin1: str, skin2: str, ends_at: datetime.datetime):
         super().__init__(timeout=None)
+        self.ends_at = ends_at
+        self.voted_users = set()
         self.add_item(CompareSelect(skin1, skin2, self))
 
 class TradeTicketView(discord.ui.View):
@@ -811,6 +885,29 @@ class TradeTicketView(discord.ui.View):
 class PublicTradeVotingView(discord.ui.View):
     def __init__(self, sub_id: int = 0):
         super().__init__(timeout=None)
+        self.sub_id = sub_id
+
+    @discord.ui.button(label="✅ Valid Trade", style=discord.ButtonStyle.green, custom_id="tsub_valid")
+    async def valid_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_guild_licensed(interaction.guild.id):
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
+            return
+        allowed, req_role_id = has_vote_role(interaction.guild, interaction.user)
+        if not allowed:
+            await interaction.response.send_message(f"❌ You must have the <@&{req_role_id}> role to vote on trade submissions.", ephemeral=True)
+            return
+        await interaction.response.send_message("✅ Recorded vote: **Valid Trade**.", ephemeral=True)
+
+    @discord.ui.button(label="❌ Invalid / Fake", style=discord.ButtonStyle.red, custom_id="tsub_invalid")
+    async def invalid_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_guild_licensed(interaction.guild.id):
+            await interaction.response.send_message("❌ Server license expired.", ephemeral=True)
+            return
+        allowed, req_role_id = has_vote_role(interaction.guild, interaction.user)
+        if not allowed:
+            await interaction.response.send_message(f"❌ You must have the <@&{req_role_id}> role to vote on trade submissions.", ephemeral=True)
+            return
+        await interaction.response.send_message("✅ Recorded vote: **Invalid Trade**.", ephemeral=True)
 
 class EphemeralLFView(discord.ui.View):
     def __init__(self, listings, guild_name):
@@ -1166,7 +1263,7 @@ async def help_cmd(interaction: discord.Interaction):
             "`/addoffer` / `/removeoffer` — Manage items in your trade offer.\n"
             "`/wfl` — Post a Win/Fair/Lose poll in the WFL channel.\n"
             "`/tradesubmit` — Submit a completed trade for review.\n"
-            "`/lfcreate` / `/lfsearch` / `/lfremove` — Manage Looking For listings and boards."
+            "`/lfcreate` / `/lfsearch` / `/lfremove` — Manage Looking For listings (max 3 active, up to 12 hrs)."
         ),
         inline=False
     )
@@ -1175,6 +1272,7 @@ async def help_cmd(interaction: discord.Interaction):
         value=(
             "`/votecreate` — Create a single skin rise/fall vote.\n"
             "`/comparevotecreate` — Create a comparison vote between two skins.\n"
+            "`/setvoterole` — Set the required role to vote on polls (`ChannelSet`).\n"
             "`/clearvotevalue` — Reset a skin's community voted value (`ClearVoteValue`)."
         ),
         inline=False
@@ -1210,9 +1308,9 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Added support for value ranges (e.g. `100 - 150`) across tracking, voting, and trade calculations.\n"
-            "• Value votes and adjustments now scale both minimum and maximum bounds equally.\n"
-            "• History graphs (`/value`) now display dual lines showing low and high value ranges over time."
+            "• Added Looking For (`/lfcreate`) limiters: up to **3 active posts** per user at a time, with a maximum duration of **12 hours (720 minutes)**.\n"
+            "• Fixed `/setvoterole` enforcement across value polls, comparison polls, and trade submissions.\n"
+            "• Integrated role vote weight multipliers (`role_impacts`) into poll outcomes."
         ),
         color=discord.Color.green()
     )
@@ -1272,7 +1370,7 @@ async def setvoterole(interaction: discord.Interaction, role: discord.Role):
         return
     c.execute("REPLACE INTO vote_role_settings (guild_id, role_id) VALUES (?, ?)", (interaction.guild.id, role.id))
     conn.commit()
-    await interaction.response.send_message(f"✅ Vote role set to {role.mention}.", ephemeral=True)
+    await interaction.response.send_message(f"✅ Vote role set to {role.mention}. Only members with this role can now vote on polls.", ephemeral=True)
 
 @bot.tree.command(name="wflchannelset", description="Set the channel where W/F/L polls will be posted")
 async def wflchannelset(interaction: discord.Interaction, channel: discord.TextChannel):
@@ -1352,6 +1450,51 @@ async def orderset(interaction: discord.Interaction, categories: str):
     conn.commit()
     await update_valuelist_board(interaction.guild)
     await interaction.response.send_message(f"✅ Value list category order successfully updated!\n**Bottom to Top order:** `{' > '.join(input_cats)}`", ephemeral=True)
+
+@bot.tree.command(name="tsubchannelsetpub", description="Set the public channel for community trade submission voting")
+async def tsubchannelsetpub(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("SELECT priv_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    priv_id = row[0] if row else None
+    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, channel.id, priv_id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Public trade voting channel set to {channel.mention}.", ephemeral=True)
+
+@bot.tree.command(name="tsubchannelsetpriv", description="Set the private staff review channel for trade submissions")
+async def tsubchannelsetpriv(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("SELECT pub_channel_id FROM tsub_settings WHERE guild_id = ?", (interaction.guild.id,))
+    row = c.fetchone()
+    pub_id = row[0] if row else None
+    c.execute("REPLACE INTO tsub_settings (guild_id, pub_channel_id, priv_channel_id) VALUES (?, ?, ?)", (interaction.guild.id, pub_id, channel.id))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Private review channel set to {channel.mention}.", ephemeral=True)
+
+@bot.tree.command(name="tradeimpactroleadd", description="Set vote weight multiplier for a specific role")
+async def tradeimpactroleadd(interaction: discord.Interaction, role: discord.Role, multiplier: float):
+    if not await check_access_predicate(interaction, "ChannelSet"):
+        return
+    c.execute("REPLACE INTO role_impacts (guild_id, role_id, impact_value) VALUES (?, ?, ?)", (interaction.guild.id, role.id, multiplier))
+    conn.commit()
+    await interaction.response.send_message(f"✅ Set vote weight multiplier for {role.mention} to `{multiplier}x`.", ephemeral=True)
+
+@bot.tree.command(name="tradeimpactroleview", description="View configured role vote weight multipliers")
+async def tradeimpactroleview(interaction: discord.Interaction):
+    if not await check_license_predicate(interaction):
+        return
+    c.execute("SELECT role_id, impact_value FROM role_impacts WHERE guild_id = ?", (interaction.guild.id,))
+    rows = c.fetchall()
+    if not rows:
+        await interaction.response.send_message("ℹ️ No custom vote weight roles configured.", ephemeral=True)
+        return
+    lines = []
+    for r_id, val in rows:
+        r_obj = interaction.guild.get_role(r_id)
+        lines.append(f"• {r_obj.mention if r_obj else r_id}: `{val}x`")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 # --- POLL & VALUE COMMANDS ---
 @bot.tree.command(name="votecreate", description="Create a rise/fall value poll for a skin")
@@ -1797,7 +1940,7 @@ async def removeoffer(interaction: discord.Interaction, skin: str):
         pass
     await interaction.response.send_message(f"🗑️ Removed **{resolved_skin.title()}** from your offer.", ephemeral=True)
 
-@bot.tree.command(name="lfcreate", description="Create a Looking For (L/F) listing on the server board")
+@bot.tree.command(name="lfcreate", description="Create a Looking For (L/F) listing on the server board (Max 3 active, max 12 hrs)")
 async def lfcreate(interaction: discord.Interaction, have: str, looking: str, duration_minutes: int = 60, extra_info: str = "None"):
     if not await check_license_predicate(interaction):
         return
@@ -1809,7 +1952,30 @@ async def lfcreate(interaction: discord.Interaction, have: str, looking: str, du
         await interaction.response.send_message("❌ No L/F channel set! Ask an admin to run `/lfchannelset` first.", ephemeral=True)
         return
 
-    clamped_mins = max(5, min(1440, duration_minutes))
+    # Purge expired listings before checking active count
+    now_str = datetime.datetime.now().isoformat()
+    c.execute("DELETE FROM lf_listings WHERE guild_id = ? AND expires_at IS NOT NULL AND expires_at < ?", (eff_id, now_str))
+    conn.commit()
+
+    # Enforce max 3 active posts per user
+    c.execute("SELECT COUNT(*) FROM lf_listings WHERE guild_id = ? AND user_id = ?", (eff_id, interaction.user.id))
+    active_count = c.fetchone()[0]
+    if active_count >= 3:
+        await interaction.response.send_message(
+            "❌ You already have **3 active L/F listings** (the maximum allowed). Use `/lfremove [listing_id]` to remove an old one or wait for one to expire.",
+            ephemeral=True
+        )
+        return
+
+    # Enforce max 12 hours (720 minutes)
+    if duration_minutes > 720:
+        await interaction.response.send_message(
+            "❌ Maximum duration for an L/F listing is **12 hours (720 minutes)**.",
+            ephemeral=True
+        )
+        return
+
+    clamped_mins = max(5, min(720, duration_minutes))
     expires_at = (datetime.datetime.now() + datetime.timedelta(minutes=clamped_mins)).isoformat()
 
     c.execute(
@@ -1821,7 +1987,10 @@ async def lfcreate(interaction: discord.Interaction, have: str, looking: str, du
 
     await interaction.response.defer(ephemeral=True)
     await update_lf_board(interaction.guild)
-    await interaction.followup.send(f"✅ Created L/F listing **#{listing_id}** (expires in {clamped_mins} mins) and updated the board!", ephemeral=True)
+    await interaction.followup.send(
+        f"✅ Created L/F listing **#{listing_id}** ({active_count + 1}/3 active slots used, expires in {clamped_mins} mins) and updated the board!",
+        ephemeral=True
+    )
 
 @bot.tree.command(name="lfsearch", description="Search active Looking For (L/F) listings")
 async def lfsearch(interaction: discord.Interaction, have: str = None, looking: str = None, id: int = None):
