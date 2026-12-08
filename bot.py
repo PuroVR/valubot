@@ -22,7 +22,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "DOCTRACKER-4.8.1-EXP"
+BOT_VERSION = "DOCTRACKER-4.8.2-EXP"
 LAST_UPDATE_DATE = "2026-12-07"
 
 intents = discord.Intents.default()
@@ -84,7 +84,7 @@ c.execute('''CREATE TABLE IF NOT EXISTS lf_settings
 c.execute('''CREATE TABLE IF NOT EXISTS lf_listings 
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT, expires_at TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS valuelist_settings 
-             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER, message_ids TEXT)''')
+             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER, message_ids TEXT, bottom_note TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS googledoc_settings 
              (guild_id INTEGER PRIMARY KEY, doc_url TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
@@ -102,9 +102,13 @@ c.execute('''CREATE TABLE IF NOT EXISTS trade_blocks
 c.execute('''CREATE TABLE IF NOT EXISTS active_trades 
              (channel_id INTEGER PRIMARY KEY, message_id INTEGER, user1_id INTEGER, user2_id INTEGER, user1_offers TEXT, user2_offers TEXT)''')
 
-# Automatic migration for legacy databases lacking message_ids or range columns
+# Automatic migration for legacy databases lacking message_ids, bottom_note, or range columns
 try:
     c.execute("ALTER TABLE valuelist_settings ADD COLUMN message_ids TEXT;")
+except sqlite3.OperationalError:
+    pass
+try:
+    c.execute("ALTER TABLE valuelist_settings ADD COLUMN bottom_note TEXT;")
 except sqlite3.OperationalError:
     pass
 try:
@@ -207,6 +211,8 @@ def format_clean_num(val: float) -> str:
 
 def parse_value_input(val_input: str) -> tuple[float | None, float | None]:
     clean_str = str(val_input).strip().replace(",", "")
+    if not clean_str or "?" in clean_str:
+        return (None, None)
     if "-" in clean_str:
         parts = clean_str.split("-", 1)
         try:
@@ -235,6 +241,8 @@ def parse_demand_value(demand_str: str) -> float:
     if not demand_str:
         return 4.0
     clean_str = demand_str.lower().strip()
+    if "?" in clean_str or clean_str in ("n/a", "none"):
+        return 4.0
     if "/" in clean_str:
         try:
             parts = clean_str.split("/")
@@ -243,7 +251,7 @@ def parse_demand_value(demand_str: str) -> float:
             if denominator > 0:
                 return round((numerator / denominator) * 8.0, 1)
         except ValueError:
-            pass
+            return 4.0
     word_map = {"very low": 1.0, "low": 2.5, "medium": 4.0, "mid": 4.0, "high": 6.0, "very high": 8.0}
     if clean_str in word_map:
         return word_map[clean_str]
@@ -316,23 +324,69 @@ def resolve_skin(guild_id: int, name_input: str) -> tuple[str, list[str]]:
     return key, []
 
 # --- GOOGLE DOC PARSER & SYNC ---
-def parse_google_doc_content(content: str) -> list[tuple[str, float, float, float | None, float | None, str, str]]:
+def parse_google_doc_content(content: str) -> tuple[list[tuple[str, float, float, float | None, float | None, str, str]], list[str], str]:
     """
-    Parses lines in the format:
-      Skin Name -- Value [vv] Demand (Tier)
-      e.g. T-Rex -- 120 [vv] 7/8 (S Tier)
-      or   Eschaton -- 450 - 525 [vv] 3/8 (S Tier)
-    Normalizes Google Docs en-dash (–) and em-dash (—) into '--' automatically.
-    Also supports optional header lines like "S TIER:" as fallback categories and manual overrides like [119.2].
-    Returns list of tuples: (skin_name, set_min, set_max, override_voted_min, override_voted_max, demand, category)
+    Parses Google Doc plain text with support for:
+      - // prefix to ignore/comment out a line completely
+      - /v marker to place all subsequent text at the bottom of the board
+      - {S Tier, A Tier, B Tier, ...} to define top-to-bottom tier ordering
+      - Skin entries like:
+          Test – 1 [vv] 1/8 (S Tier)
+          Test – 2 [vv] ?/? (A Tier)
+          Test – 3 [vv] ?/8 (B Tier)
+          Test – 4 [vv] 1/? (C Tier)
+          Test – 5 1/8 (D Tier)
+          Test – 6 [vv] (F Tier)
+          Test – 7 [vv] 1/8 (F Tier)
+    Returns: (parsed_skins, ordered_categories, bottom_note)
     """
-    lines = [line.strip().lstrip("•-*").strip() for line in content.split('\n') if line.strip()]
+    raw_lines = content.splitlines()
     parsed_skins = []
+    ordered_categories = []
+    bottom_lines = []
     current_category = "Uncategorized"
+    in_bottom_section = False
 
-    for line in lines:
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            if in_bottom_section and bottom_lines and bottom_lines[-1] != "":
+                bottom_lines.append("")
+            continue
+
+        # Check for // comment lines (ignore completely)
+        clean_bullet = stripped.lstrip("•-*").strip()
+        if clean_bullet.startswith("//"):
+            continue
+
+        # Check for /v marker (everything from /v onward goes to bottom section)
+        if re.match(r'^/v(?:\s|$)', clean_bullet, re.IGNORECASE):
+            in_bottom_section = True
+            after_v = re.sub(r'^/v\s*', '', clean_bullet, flags=re.IGNORECASE).strip()
+            if after_v:
+                bottom_lines.append(after_v)
+            continue
+
+        if in_bottom_section:
+            bottom_lines.append(clean_bullet)
+            continue
+
+        # Check for tier order block {S Tier, A Tier, B Tier, ...}
+        brace_match = re.search(r'\{([^{}]+)\}', clean_bullet)
+        if brace_match:
+            tier_items = [t.strip().title() for t in brace_match.group(1).split(",") if t.strip()]
+            if tier_items:
+                for t_item in tier_items:
+                    if t_item not in ordered_categories:
+                        ordered_categories.append(t_item)
+            # If the line only contained the {...} block, continue; otherwise strip {...} and keep parsing
+            remainder = (clean_bullet[:brace_match.start()] + clean_bullet[brace_match.end():]).strip()
+            if not remainder:
+                continue
+            clean_bullet = remainder
+
         # Normalize Google Docs auto-formatted dashes (en-dash – and em-dash —) to "--"
-        normalized_line = line.replace("–", "--").replace("—", "--")
+        normalized_line = clean_bullet.replace("–", "--").replace("—", "--")
 
         # Check for standalone section headers like "S TIER:" or "COLLECTORS TIER"
         if "--" not in normalized_line and len(normalized_line) <= 35:
@@ -346,44 +400,49 @@ def parse_google_doc_content(content: str) -> list[tuple[str, float, float, floa
             skin_name = parts[0].strip().lower()
             rest = parts[1].strip()
 
-            if not skin_name:
+            if not skin_name or not rest:
                 continue
 
-            # 1. Extract trailing "(Tier)" if present
+            # 1. Extract trailing "(Tier)" if present (ignoring demand like "(7/8)")
             category = current_category
             cat_match = re.search(r'\(([^()]+)\)\s*$', rest)
             if cat_match:
                 possible_cat = cat_match.group(1).strip()
-                # Make sure it's not a demand fraction like "(7/8)"
-                if not re.match(r'^\d+(?:\.\d+)?/\d+$', possible_cat):
+                if not re.match(r'^[\d?]+(?:\.\d+)?/[\d?]+$', possible_cat):
                     category = possible_cat.title()
                     rest = rest[:cat_match.start()].strip()
 
             # 2. Extract [vv] placeholder or manual voted override like [119.2] or [115 - 125]
             override_v_min = None
             override_v_max = None
-            vv_match = re.search(r'\[([^\]]+)\]', rest)
+            vv_match = re.search(r'\[([^\]]*)\]', rest)
             if vv_match:
                 inside_brackets = vv_match.group(1).strip().lower()
-                if inside_brackets != "vv":
+                if inside_brackets and inside_brackets != "vv":
                     ov_min, ov_max = parse_value_input(inside_brackets)
                     if ov_min is not None:
                         override_v_min, override_v_max = ov_min, ov_max
                 rest = (rest[:vv_match.start()] + " " + rest[vv_match.end():]).strip()
 
-            # 3. Extract trailing demand (e.g., "7/8" or "(7/8)")
-            demand = "8/8"
-            demand_match = re.search(r'\(?(\d+(?:\.\d+)?/\d+)\)?\s*$', rest)
+            # 3. Extract trailing demand (supports 1/8, ?/?, ?/8, 1/?, or numeric/word demand)
+            demand = "N/A"
+            demand_match = re.search(r'\(?([\d?]+(?:\.\d+)?/[\d?]+)\)?\s*$', rest)
             if demand_match:
                 demand = demand_match.group(1).strip()
                 rest = rest[:demand_match.start()].strip()
+            else:
+                word_dem_match = re.search(r'\b(very low|very high|low|medium|mid|high)\b\s*$', rest, re.IGNORECASE)
+                if word_dem_match:
+                    demand = word_dem_match.group(1).strip().title()
+                    rest = rest[:word_dem_match.start()].strip()
 
             # 4. Parse base set value (single number or range like "450 - 525")
             v_min, v_max = parse_value_input(rest)
-            if v_min is not None:
+            if v_min is not None and v_max is not None:
                 parsed_skins.append((skin_name, v_min, v_max, override_v_min, override_v_max, demand, category))
 
-    return parsed_skins
+    bottom_note = "\n".join(bottom_lines).strip()
+    return parsed_skins, ordered_categories, bottom_note
 
 async def sync_google_doc_for_guild(guild: discord.Guild) -> tuple[bool, str, int, int, int]:
     eff_id = get_effective_guild_id(guild.id, "ValueList")
@@ -402,8 +461,8 @@ async def sync_google_doc_for_guild(guild: discord.Guild) -> tuple[bool, str, in
     except Exception as e:
         return False, f"Error downloading Google Doc: `{e}`", 0, 0, 0
 
-    extracted_skins = parse_google_doc_content(doc_text)
-    if not extracted_skins:
+    extracted_skins, ordered_categories, bottom_note = parse_google_doc_content(doc_text)
+    if not extracted_skins and not bottom_note:
         return False, "Downloaded Google Doc, but could not find any valid entries matching `Skin -- Value [vv] Demand (Tier)`.", 0, 0, 0
 
     count_added = 0
@@ -445,6 +504,12 @@ async def sync_google_doc_for_guild(guild: discord.Guild) -> tuple[bool, str, in
         c.execute(f"DELETE FROM skins WHERE guild_id = ? AND name IN ({placeholders})", [eff_id] + orphaned_skins)
         c.execute(f"DELETE FROM history WHERE guild_id = ? AND name IN ({placeholders})", [eff_id] + orphaned_skins)
 
+    if ordered_categories:
+        c.execute("DELETE FROM category_order WHERE guild_id = ?", (eff_id,))
+        for idx, cat_name in enumerate(ordered_categories):
+            c.execute("REPLACE INTO category_order (guild_id, category, position) VALUES (?, ?, ?)", (eff_id, cat_name, idx))
+
+    c.execute("UPDATE valuelist_settings SET bottom_note = ? WHERE guild_id = ?", (bottom_note, guild.id))
     conn.commit()
     return True, "Success", count_added, count_updated, len(orphaned_skins)
 
@@ -769,18 +834,18 @@ async def update_valuelist_board(guild: discord.Guild):
     c.execute("SELECT name, set_min, set_max, voted_min, voted_max, demand, category FROM skins WHERE guild_id = ? ORDER BY voted_max DESC", (eff_id,))
     skins = c.fetchall()
     
-    c.execute("SELECT channel_id, message_ids FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
+    c.execute("SELECT channel_id, message_ids, bottom_note FROM valuelist_settings WHERE guild_id = ?", (guild.id,))
     setting = c.fetchone()
     if not setting or not setting[0]:
         return
-    channel_id, old_msg_ids_json = setting
+    channel_id, old_msg_ids_json, bottom_note = setting
     channel = guild.get_channel(channel_id)
     if not channel:
         return
 
     old_msg_ids = json.loads(old_msg_ids_json) if old_msg_ids_json else []
 
-    if not skins:
+    if not skins and not bottom_note:
         embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
         embed.description = "No verified skins tracked yet! Link a Google Doc with `/doclink` and run `/vupdate`."
         embed.set_footer(text="Updates automatically every 5 minutes")
@@ -813,7 +878,7 @@ async def update_valuelist_board(guild: discord.Guild):
             categories[cat_name] = []
         set_plain = format_value_plain(s_min, s_max)
         voted_plain = format_value_plain(v_min, v_max)
-        # Renders in exact template format: T-Rex -- 120 119.2 7/8
+        # Renders in template format: T-Rex -- 120 119.2 7/8
         categories[cat_name].append(f"**{name.title()}** -- {set_plain} {voted_plain} {demand}")
 
     c.execute("SELECT category, position FROM category_order WHERE guild_id = ?", (eff_id,))
@@ -872,6 +937,19 @@ async def update_valuelist_board(guild: discord.Guild):
 
             current_embed.add_field(name=field_title, value=field_val, inline=False)
             current_char_count += len(field_title) + len(field_val)
+
+    # Append /v bottom section text at the bottom of the board if present
+    if bottom_note:
+        note_chunks = [bottom_note[i:i+1000] for i in range(0, len(bottom_note), 1000)]
+        for idx, chunk in enumerate(note_chunks):
+            field_name = "📌 Rises / Drops & Updates" if idx == 0 else f"📌 Rises / Drops & Updates (Cont. {idx+1})"
+            if current_char_count + len(field_name) + len(chunk) > 5500 or len(current_embed.fields) >= 25:
+                current_embed.set_footer(text="Updates automatically every 5 minutes (Continued below...)")
+                embeds.append(current_embed)
+                current_embed = discord.Embed(color=discord.Color.gold(), timestamp=datetime.datetime.now())
+                current_char_count = 50
+            current_embed.add_field(name=field_name, value=chunk, inline=False)
+            current_char_count += len(field_name) + len(chunk)
 
     current_embed.set_footer(text="Updates automatically every 5 minutes")
     embeds.append(current_embed)
@@ -1428,7 +1506,7 @@ async def help_cmd(interaction: discord.Interaction):
             "`/value [skin]` — Check a skin's value range, demand, and dual-line history graph.\n"
             "`/doclink [url]` — Link or view the Google Doc used for skin values (`ValueEdits`).\n"
             "`/vupdate` — Sync skin values from the linked Google Doc and prune unlisted items (`ValueEdits`).\n"
-            "`/orderset [categories]` — Set category order left-to-right (bottom-to-top) (`ValueEdits`).\n"
+            "`/orderset [categories]` — Set fallback category order left-to-right (bottom-to-top) (`ValueEdits`).\n"
             "`/valuelistchannelset` — Set the live value list board channel (`ChannelSet`).\n"
             "`/aliasadd` — Add a custom alias for a skin."
         ),
@@ -1486,9 +1564,9 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Replaced Discord channel value tracking with **Google Docs integration** (`/doclink`).\n"
-            "• Added support for `Skin -- Value [vv] Demand (Tier)` template syntax, including automatic normalization for Google Docs en-dashes (`–`) and em-dashes (`—`).\n"
-            "• Updated `/vupdate` and auto-sync to pull directly from your linked Google Doc."
+            "• Added `//` prefix support in Google Docs to ignore commented lines.\n"
+            "• Added `/v` bottom-section marker to place subsequent text (Rises/Drops) at the bottom of the board.\n"
+            "• Added `{S Tier, A Tier, ...}` tier-ordering syntax inside Google Docs and improved `?` / missing-field contingencies."
         ),
         color=discord.Color.green()
     )
