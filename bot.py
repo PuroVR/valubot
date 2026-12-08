@@ -22,7 +22,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "DOCTRACKER-4.8.2-EXP"
+BOT_VERSION = "DOCTRACKER-4.8.3-EXP"
 LAST_UPDATE_DATE = "2026-12-07"
 
 intents = discord.Intents.default()
@@ -337,7 +337,7 @@ def parse_google_doc_content(content: str) -> tuple[list[tuple[str, float, float
           Test – 4 [vv] 1/? (C Tier)
           Test – 5 1/8 (D Tier)
           Test – 6 [vv] (F Tier)
-          Test – 7 [vv] 1/8 (F Tier)
+          Test – 7 [vv] 1/8 (Collectors Tier)
     Returns: (parsed_skins, ordered_categories, bottom_note)
     """
     raw_lines = content.splitlines()
@@ -359,8 +359,8 @@ def parse_google_doc_content(content: str) -> tuple[list[tuple[str, float, float
         if clean_bullet.startswith("//"):
             continue
 
-        # Check for /v marker (everything from /v onward goes to bottom section)
-        if re.match(r'^/v(?:\s|$)', clean_bullet, re.IGNORECASE):
+        # Check for /v marker (only when /v is the line command/token, not inside a skin or tier line)
+        if re.match(r'^/v(?:\s+.*)?$', clean_bullet, re.IGNORECASE):
             in_bottom_section = True
             after_v = re.sub(r'^/v\s*', '', clean_bullet, flags=re.IGNORECASE).strip()
             if after_v:
@@ -368,8 +368,12 @@ def parse_google_doc_content(content: str) -> tuple[list[tuple[str, float, float
             continue
 
         if in_bottom_section:
-            bottom_lines.append(clean_bullet)
-            continue
+            # Guard against accidental /v placement above skin/tier entries
+            if "–" in clean_bullet or "—" in clean_bullet or "--" in clean_bullet:
+                in_bottom_section = False
+            else:
+                bottom_lines.append(clean_bullet)
+                continue
 
         # Check for tier order block {S Tier, A Tier, B Tier, ...}
         brace_match = re.search(r'\{([^{}]+)\}', clean_bullet)
@@ -379,7 +383,6 @@ def parse_google_doc_content(content: str) -> tuple[list[tuple[str, float, float
                 for t_item in tier_items:
                     if t_item not in ordered_categories:
                         ordered_categories.append(t_item)
-            # If the line only contained the {...} block, continue; otherwise strip {...} and keep parsing
             remainder = (clean_bullet[:brace_match.start()] + clean_bullet[brace_match.end():]).strip()
             if not remainder:
                 continue
@@ -400,7 +403,7 @@ def parse_google_doc_content(content: str) -> tuple[list[tuple[str, float, float
             skin_name = parts[0].strip().lower()
             rest = parts[1].strip()
 
-            if not skin_name or not rest:
+            if not skin_name:
                 continue
 
             # 1. Extract trailing "(Tier)" if present (ignoring demand like "(7/8)")
@@ -436,10 +439,11 @@ def parse_google_doc_content(content: str) -> tuple[list[tuple[str, float, float
                     demand = word_dem_match.group(1).strip().title()
                     rest = rest[:word_dem_match.start()].strip()
 
-            # 4. Parse base set value (single number or range like "450 - 525")
+            # 4. Parse base set value (single number or range like "450 - 525"); default to 0 if omitted
             v_min, v_max = parse_value_input(rest)
-            if v_min is not None and v_max is not None:
-                parsed_skins.append((skin_name, v_min, v_max, override_v_min, override_v_max, demand, category))
+            if v_min is None or v_max is None:
+                v_min, v_max = 0.0, 0.0
+            parsed_skins.append((skin_name, v_min, v_max, override_v_min, override_v_max, demand, category))
 
     bottom_note = "\n".join(bottom_lines).strip()
     return parsed_skins, ordered_categories, bottom_note
@@ -878,7 +882,6 @@ async def update_valuelist_board(guild: discord.Guild):
             categories[cat_name] = []
         set_plain = format_value_plain(s_min, s_max)
         voted_plain = format_value_plain(v_min, v_max)
-        # Renders in template format: T-Rex -- 120 119.2 7/8
         categories[cat_name].append(f"**{name.title()}** -- {set_plain} {voted_plain} {demand}")
 
     c.execute("SELECT category, position FROM category_order WHERE guild_id = ?", (eff_id,))
