@@ -19,11 +19,11 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 1485768250963787911
+BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "SPEAKEASY-4.7"
-LAST_UPDATE_DATE = "2026-12-06"
+BOT_VERSION = "DOCTRACKER-4.8-EXP"
+LAST_UPDATE_DATE = "2026-12-07"
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -41,7 +41,6 @@ class ValUBot(commands.Bot):
         self.add_view(LFBoardView(listings=[], guild_id=0))
         self.add_view(SingleSkinVoteView(skin_name="", direction="", ends_at=datetime.datetime.now()))
         self.add_view(CompareSkinVoteView(skin1="", skin2="", ends_at=datetime.datetime.now()))
-        self.add_view(ReferenceMessageView())
 
 bot = ValUBot()
 
@@ -86,8 +85,8 @@ c.execute('''CREATE TABLE IF NOT EXISTS lf_listings
              (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, username TEXT, have_text TEXT, looking_text TEXT, extra_text TEXT, expires_at TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS valuelist_settings 
              (guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER, message_ids TEXT)''')
-c.execute('''CREATE TABLE IF NOT EXISTS valuereference_settings 
-             (guild_id INTEGER PRIMARY KEY, channel_id INTEGER)''')
+c.execute('''CREATE TABLE IF NOT EXISTS googledoc_settings 
+             (guild_id INTEGER PRIMARY KEY, doc_url TEXT)''')
 c.execute('''CREATE TABLE IF NOT EXISTS tsub_settings 
              (guild_id INTEGER PRIMARY KEY, pub_channel_id INTEGER, priv_channel_id INTEGER)''')
 c.execute('''CREATE TABLE IF NOT EXISTS vote_role_settings 
@@ -199,7 +198,14 @@ def get_member_vote_weight(guild: discord.Guild, member: discord.Member) -> floa
         return float(row[0])
     return 1.0
 
-def parse_value_input(val_input: str) -> tuple[float, float]:
+def format_clean_num(val: float) -> str:
+    if val is None:
+        return "0"
+    if float(val).is_integer():
+        return str(int(val))
+    return str(round(val, 2))
+
+def parse_value_input(val_input: str) -> tuple[float | None, float | None]:
     clean_str = str(val_input).strip().replace(",", "")
     if "-" in clean_str:
         parts = clean_str.split("-", 1)
@@ -213,12 +219,17 @@ def parse_value_input(val_input: str) -> tuple[float, float]:
         single = float(clean_str)
         return (single, single)
     except ValueError:
-        return (0.0, 0.0)
+        return (None, None)
 
 def format_value_display(min_val: float, max_val: float) -> str:
     if min_val == max_val:
-        return f"`{min_val}`"
-    return f"`{min_val} - {max_val}`"
+        return f"`{format_clean_num(min_val)}`"
+    return f"`{format_clean_num(min_val)} - {format_clean_num(max_val)}`"
+
+def format_value_plain(min_val: float, max_val: float) -> str:
+    if min_val == max_val:
+        return format_clean_num(min_val)
+    return f"{format_clean_num(min_val)} - {format_clean_num(max_val)}"
 
 def parse_demand_value(demand_str: str) -> float:
     if not demand_str:
@@ -304,219 +315,139 @@ def resolve_skin(guild_id: int, name_input: str) -> tuple[str, list[str]]:
         return "", matches
     return key, []
 
-def parse_bulk_skin_messages(content: str, embeds: list) -> list[tuple[str, float, float, str, str]]:
-    text_to_parse = content
-    if not text_to_parse and embeds:
-        emb = embeds[0]
-        text_to_parse = f"{emb.title or ''}\n{emb.description or ''}\n" + "\n".join([f"{f.name}: {f.value}" for f in emb.fields])
-
-    if not text_to_parse:
-        return []
-
-    lines = [line.strip() for line in text_to_parse.split('\n') if line.strip()]
+# --- GOOGLE DOC PARSER & SYNC ---
+def parse_google_doc_content(content: str) -> list[tuple[str, float, float, float | None, float | None, str, str]]:
+    """
+    Parses lines in the format:
+      Skin Name -- Value [vv] Demand (Tier)
+      e.g. T-Rex -- 120 [vv] 7/8 (S Tier)
+      or   Eschaton -- 450 - 525 [vv] 3/8 (S Tier)
+    Also supports optional header lines like "S TIER:" as fallback categories and optional manual overrides like [119.2].
+    Returns list of tuples: (skin_name, set_min, set_max, override_voted_min, override_voted_max, demand, category)
+    """
+    lines = [line.strip().lstrip("•-*").strip() for line in content.split('\n') if line.strip()]
     parsed_skins = []
+    current_category = "Uncategorized"
 
-    has_labels = any(
-        l.lower().startswith("skin:") or l.lower().startswith("item:") or l.lower().startswith("name:") or
-        l.lower().startswith("value:") or l.lower().startswith("set value:") or
-        l.lower().startswith("demand:") or
-        l.lower().startswith("tier:") or l.lower().startswith("category:") or l.lower().startswith("cat:")
-        for l in lines
-    )
+    for line in lines:
+        # Check for standalone section headers like "S TIER:" or "COLLECTORS TIER"
+        if "--" not in line and len(line) <= 35:
+            header_clean = line.rstrip(":").strip()
+            if header_clean and not any(ch.isdigit() for ch in header_clean):
+                current_category = header_clean.title()
+                continue
 
-    if has_labels:
-        current_skin, current_min, current_max, current_demand, current_tier = None, None, None, None, None
-        for line in lines:
-            lower_line = line.lower()
-            if lower_line.startswith("skin:") or lower_line.startswith("item:") or lower_line.startswith("name:"):
-                if current_skin and current_min is not None:
-                    parsed_skins.append((current_skin, current_min, current_max, current_demand or "8/8", current_tier or "Uncategorized"))
-                    current_skin, current_min, current_max, current_demand, current_tier = None, None, None, None, None
-                current_skin = line.split(":", 1)[1].strip().lower()
-            elif lower_line.startswith("value:") or lower_line.startswith("set value:"):
-                val_raw = line.split(":", 1)[1].strip()
-                current_min, current_max = parse_value_input(val_raw)
-            elif lower_line.startswith("demand:"):
-                current_demand = line.split(":", 1)[1].strip()
-            elif lower_line.startswith("tier:") or lower_line.startswith("category:") or lower_line.startswith("cat:"):
-                current_tier = line.split(":", 1)[1].strip()
+        if "--" in line:
+            parts = line.split("--", 1)
+            skin_name = parts[0].strip().lower()
+            rest = parts[1].strip()
 
-        if current_skin and current_min is not None:
-            parsed_skins.append((current_skin, current_min, current_max, current_demand or "8/8", current_tier or "Uncategorized"))
-    else:
-        i = 0
-        while i < len(lines):
-            if i + 1 < len(lines):
-                skin_name = lines[i].lower()
-                try:
-                    val_min, val_max = parse_value_input(lines[i+1])
-                    demand = lines[i+2] if i + 2 < len(lines) else "8/8"
-                    tier = lines[i+3] if i + 3 < len(lines) else "Uncategorized"
-                    parsed_skins.append((skin_name, val_min, val_max, demand, tier))
-                    i += 4
-                except ValueError:
-                    i += 1
-            else:
-                break
+            if not skin_name:
+                continue
+
+            # 1. Extract trailing "(Tier)" if present
+            category = current_category
+            cat_match = re.search(r'\(([^()]+)\)\s*$', rest)
+            if cat_match:
+                possible_cat = cat_match.group(1).strip()
+                # Make sure it's not a demand fraction like "(7/8)"
+                if not re.match(r'^\d+(?:\.\d+)?/\d+$', possible_cat):
+                    category = possible_cat.title()
+                    rest = rest[:cat_match.start()].strip()
+
+            # 2. Extract [vv] placeholder or manual voted override like [119.2] or [115 - 125]
+            override_v_min = None
+            override_v_max = None
+            vv_match = re.search(r'\[([^\]]+)\]', rest)
+            if vv_match:
+                inside_brackets = vv_match.group(1).strip().lower()
+                if inside_brackets != "vv":
+                    ov_min, ov_max = parse_value_input(inside_brackets)
+                    if ov_min is not None:
+                        override_v_min, override_v_max = ov_min, ov_max
+                rest = (rest[:vv_match.start()] + " " + rest[vv_match.end():]).strip()
+
+            # 3. Extract trailing demand (e.g., "7/8" or "(7/8)")
+            demand = "8/8"
+            demand_match = re.search(r'\(?(\d+(?:\.\d+)?/\d+)\)?\s*$', rest)
+            if demand_match:
+                demand = demand_match.group(1).strip()
+                rest = rest[:demand_match.start()].strip()
+
+            # 4. Parse base set value (single number or range like "450 - 525")
+            v_min, v_max = parse_value_input(rest)
+            if v_min is not None:
+                parsed_skins.append((skin_name, v_min, v_max, override_v_min, override_v_max, demand, category))
 
     return parsed_skins
 
-async def apply_reference_reaction(message: discord.Message, valid_count: int):
-    target_emoji = "✅" if valid_count > 0 else "❌"
-    try:
-        for reaction in message.reactions:
-            if reaction.me and str(reaction.emoji) != target_emoji:
-                await message.remove_reaction(reaction.emoji, bot.user)
-        if target_emoji not in [str(r.emoji) for r in message.reactions if r.me]:
-            await message.add_reaction(target_emoji)
-    except Exception:
-        pass
-
-async def scan_reference_channel(guild: discord.Guild, channel: discord.TextChannel) -> tuple[int, int, int]:
+async def sync_google_doc_for_guild(guild: discord.Guild) -> tuple[bool, str, int, int, int]:
     eff_id = get_effective_guild_id(guild.id, "ValueList")
+    c.execute("SELECT doc_url FROM googledoc_settings WHERE guild_id = ?", (eff_id,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        return False, "No Google Doc linked! Run `/doclink [url]` first.", 0, 0, 0
+
+    doc_url = row[0]
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(doc_url, timeout=12) as resp:
+                if resp.status != 200:
+                    return False, f"Failed to fetch Google Doc (HTTP `{resp.status}`). Make sure sharing is set to **'Anyone with the link can view'**.", 0, 0, 0
+                doc_text = await resp.text()
+    except Exception as e:
+        return False, f"Error downloading Google Doc: `{e}`", 0, 0, 0
+
+    extracted_skins = parse_google_doc_content(doc_text)
+    if not extracted_skins:
+        return False, "Downloaded Google Doc, but could not find any valid entries matching `Skin -- Value [vv] Demand (Tier)`.", 0, 0, 0
+
     count_added = 0
     count_updated = 0
     scanned_skins = set()
+    today = datetime.date.today().strftime("%Y-%m-%d")
 
-    async for message in channel.history(limit=500):
-        if message.author.bot and message.author.id == bot.user.id:
-            if not message.components:
-                try:
-                    await message.edit(view=ReferenceMessageView())
-                except Exception:
-                    pass
-        
-        extracted_skins = parse_bulk_skin_messages(message.content, message.embeds)
-        await apply_reference_reaction(message, len(extracted_skins))
+    for skin_name, v_min, v_max, ov_v_min, ov_v_max, demand, tier in extracted_skins:
+        scanned_skins.add(skin_name)
+        c.execute("SELECT voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
+        existing = c.fetchone()
 
-        for skin_name, v_min, v_max, demand, tier in extracted_skins:
-            if skin_name and v_min is not None:
-                scanned_skins.add(skin_name)
-                c.execute("SELECT voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-                existing = c.fetchone()
-                voted_min = existing[0] if existing and existing[0] is not None else v_min
-                voted_max = existing[1] if existing and existing[1] is not None else v_max
-                
-                today = datetime.date.today().strftime("%Y-%m-%d")
-                c.execute("REPLACE INTO skins (guild_id, name, set_min, set_max, voted_min, voted_max, demand, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                          (eff_id, skin_name, v_min, v_max, voted_min, voted_max, demand, tier))
-                c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                          (eff_id, skin_name, v_min, v_max, voted_min, voted_max, today))
-                if existing:
-                    count_updated += 1
-                else:
-                    count_added += 1
+        if ov_v_min is not None and ov_v_max is not None:
+            v_min_voted = ov_v_min
+            v_max_voted = ov_v_max
+        elif existing and existing[0] is not None:
+            v_min_voted = existing[0]
+            v_max_voted = existing[1] if existing[1] is not None else existing[0]
+        else:
+            v_min_voted = v_min
+            v_max_voted = v_max
+
+        c.execute("REPLACE INTO skins (guild_id, name, set_min, set_max, voted_min, voted_max, demand, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                  (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, demand, tier))
+        c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, today))
+
+        if existing:
+            count_updated += 1
+        else:
+            count_added += 1
 
     c.execute("SELECT name FROM skins WHERE guild_id = ?", (eff_id,))
-    db_skins = [row[0] for row in c.fetchall()]
+    db_skins = [r[0] for r in c.fetchall()]
     orphaned_skins = [s for s in db_skins if s not in scanned_skins]
-    
+
     if orphaned_skins:
         placeholders = ",".join("?" for _ in orphaned_skins)
         c.execute(f"DELETE FROM skins WHERE guild_id = ? AND name IN ({placeholders})", [eff_id] + orphaned_skins)
         c.execute(f"DELETE FROM history WHERE guild_id = ? AND name IN ({placeholders})", [eff_id] + orphaned_skins)
 
     conn.commit()
-    return count_added, count_updated, len(orphaned_skins)
-
-# --- INTERACTIVE REFERENCE MESSAGE VIEW & MODAL ---
-class ReferenceEditModal(discord.ui.Modal, title="Edit Reference Skin Entry"):
-    content_input = discord.ui.TextInput(
-        label="Skin Data (Standard Format)",
-        style=discord.TextStyle.paragraph,
-        placeholder="Skin\nValue Range\nDemand\nTier",
-        required=True,
-        max_length=2000
-    )
-
-    def __init__(self, message: discord.Message):
-        super().__init__()
-        self.message = message
-        self.content_input.default = message.content
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if not await check_license_predicate(interaction):
-            return
-        if not has_bot_permission(interaction.guild, interaction.user, "ValueEdits") and interaction.user.id != interaction.guild.owner_id:
-            await interaction.response.send_message("❌ You lack permission to edit reference entries.", ephemeral=True)
-            return
-
-        new_content = self.content_input.value
-        extracted_skins = parse_bulk_skin_messages(new_content, [])
-        if not extracted_skins:
-            await interaction.response.send_message("❌ Invalid format! Could not parse any skins from your input.", ephemeral=True)
-            return
-
-        eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
-
-        old_skins = parse_bulk_skin_messages(self.message.content, self.message.embeds)
-        for skin_name, _, _, _, _ in old_skins:
-            c.execute("DELETE FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-            c.execute("DELETE FROM history WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-
-        today = datetime.date.today().strftime("%Y-%m-%d")
-        for skin_name, v_min, v_max, demand, tier in extracted_skins:
-            c.execute("SELECT voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-            existing = c.fetchone()
-            v_min_voted = existing[0] if existing and existing[0] is not None else v_min
-            v_max_voted = existing[1] if existing and existing[1] is not None else v_max
-            c.execute("REPLACE INTO skins (guild_id, name, set_min, set_max, voted_min, voted_max, demand, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                      (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, demand, tier))
-            c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                      (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, today))
-        conn.commit()
-
-        formatted_lines = []
-        for skin_name, v_min, v_max, demand, tier in extracted_skins:
-            val_str = f"{int(v_min) if v_min.is_integer() else v_min} - {int(v_max) if v_max.is_integer() else v_max}" if v_min != v_max else str(int(v_min) if v_min.is_integer() else v_min)
-            formatted_lines.extend([skin_name.title(), val_str, demand, tier])
-        new_text = "\n".join(formatted_lines)
-
-        try:
-            await self.message.edit(content=new_text, view=ReferenceMessageView())
-        except Exception as e:
-            print(f"[ERROR] Failed to edit reference message: {e}")
-
-        await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message("✅ Reference entry updated successfully!", ephemeral=True)
-
-class ReferenceMessageView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="✏️ Edit", style=discord.ButtonStyle.primary, custom_id="ref_edit_btn")
-    async def edit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(ReferenceEditModal(interaction.message))
-
-    @discord.ui.button(label="🗑️ Delete", style=discord.ButtonStyle.red, custom_id="ref_delete_btn")
-    async def delete_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await check_license_predicate(interaction):
-            return
-        if not has_bot_permission(interaction.guild, interaction.user, "ValueEdits") and interaction.user.id != interaction.guild.owner_id:
-            await interaction.response.send_message("❌ You lack permission to delete reference entries.", ephemeral=True)
-            return
-
-        extracted_skins = parse_bulk_skin_messages(interaction.message.content, interaction.message.embeds)
-        eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
-        
-        for skin_name, _, _, _, _ in extracted_skins:
-            c.execute("DELETE FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-            c.execute("DELETE FROM history WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-        conn.commit()
-
-        try:
-            await interaction.message.delete()
-        except Exception:
-            pass
-
-        await update_valuelist_board(interaction.guild)
-        await interaction.response.send_message("🗑️ Reference entry deleted and skins removed.", ephemeral=True)
+    return True, "Success", count_added, count_updated, len(orphaned_skins)
 
 # --- BOT OWNER & NON-OWNER CONVERSATIONAL MODERATION POOLS ---
 owner_listening_windows = {}
 non_owner_listening_windows = {}
 
-# Load system dictionary if available on Linux/Mac host, otherwise use fallback
 SYSTEM_WORDS = []
 if os.path.exists("/usr/share/dict/words"):
     try:
@@ -669,7 +600,6 @@ async def on_message(message: discord.Message):
         win_key = (message.guild.id, message.channel.id)
         lower_content = message.content.lower()
 
-        # Check for nvm / nevermind
         if re.search(r'\b(nvm|nevermind)\b', lower_content):
             if win_key in owner_listening_windows:
                 del owner_listening_windows[win_key]
@@ -797,42 +727,6 @@ async def on_message(message: discord.Message):
             await bot.process_commands(message)
             return
 
-    # --- 2. VALUE REFERENCE CHANNEL LISTENER ---
-    c.execute("SELECT channel_id FROM valuereference_settings WHERE guild_id = ?", (message.guild.id,))
-    row = c.fetchone()
-    if row and row[0] == message.channel.id:
-        if is_guild_licensed(message.guild.id):
-            extracted_skins = parse_bulk_skin_messages(message.content, message.embeds)
-            await apply_reference_reaction(message, len(extracted_skins))
-            if extracted_skins:
-                eff_id = get_effective_guild_id(message.guild.id, "ValueList")
-                for skin_name, v_min, v_max, demand, tier in extracted_skins:
-                    if skin_name and v_min is not None:
-                        c.execute("SELECT voted_min, voted_max FROM skins WHERE guild_id = ? AND name = ?", (eff_id, skin_name))
-                        existing = c.fetchone()
-                        v_min_voted = existing[0] if existing and existing[0] is not None else v_min
-                        v_max_voted = existing[1] if existing and existing[1] is not None else v_max
-                        today = datetime.date.today().strftime("%Y-%m-%d")
-                        c.execute("REPLACE INTO skins (guild_id, name, set_min, set_max, voted_min, voted_max, demand, category) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                                  (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, demand, tier))
-                        c.execute("INSERT INTO history (guild_id, name, set_min, set_max, voted_min, voted_max, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                  (eff_id, skin_name, v_min, v_max, v_min_voted, v_max_voted, today))
-                conn.commit()
-                await update_valuelist_board(message.guild)
-
-                formatted_lines = []
-                for skin_name, v_min, v_max, demand, tier in extracted_skins:
-                    val_str = f"{int(v_min) if v_min.is_integer() else v_min} - {int(v_max) if v_max.is_integer() else v_max}" if v_min != v_max else str(int(v_min) if v_min.is_integer() else v_min)
-                    formatted_lines.extend([skin_name.title(), val_str, demand, tier])
-                bot_message_text = "\n".join(formatted_lines)
-
-                try:
-                    await message.delete()
-                except Exception:
-                    pass
-
-                await message.channel.send(content=bot_message_text, view=ReferenceMessageView())
-
     await bot.process_commands(message)
 
 async def update_lf_board(guild: discord.Guild):
@@ -884,7 +778,7 @@ async def update_valuelist_board(guild: discord.Guild):
 
     if not skins:
         embed = discord.Embed(title="📈 Live Dinosaur Value List", color=discord.Color.gold(), timestamp=datetime.datetime.now())
-        embed.description = "No verified skins tracked yet! Add valid messages to your reference channel and run `/vupdate`."
+        embed.description = "No verified skins tracked yet! Link a Google Doc with `/doclink` and run `/vupdate`."
         embed.set_footer(text="Updates automatically every 5 minutes")
         
         try:
@@ -913,9 +807,10 @@ async def update_valuelist_board(guild: discord.Guild):
         cat_name = cat if cat else "Uncategorized"
         if cat_name not in categories:
             categories[cat_name] = []
-        voted_str = format_value_display(v_min, v_max)
-        set_str = format_value_display(s_min, s_max)
-        categories[cat_name].append(f"**{name.title()}** — Voted: {voted_str} | Set: {set_str} | Demand: `{demand}`")
+        set_plain = format_value_plain(s_min, s_max)
+        voted_plain = format_value_plain(v_min, v_max)
+        # Renders in exact template format: T-Rex -- 120 119.2 7/8
+        categories[cat_name].append(f"**{name.title()}** -- {set_plain} {voted_plain} {demand}")
 
     c.execute("SELECT category, position FROM category_order WHERE guild_id = ?", (eff_id,))
     order_map = {row[0]: row[1] for row in c.fetchall()}
@@ -936,11 +831,12 @@ async def update_valuelist_board(guild: discord.Guild):
         current_chunk = []
         current_length = 0
         chunk_index = 1
+        header_upper = cat_name.upper()
         
         for item in items:
             line_len = len(item) + 1
             if current_length + line_len > 1000:
-                field_title = f"📁 {cat_name} (Part {chunk_index})"
+                field_title = f"{header_upper} (Part {chunk_index}):"
                 field_val = "\n".join(current_chunk)
                 
                 if current_char_count + len(field_title) + len(field_val) > 5500 or len(current_embed.fields) >= 25:
@@ -961,7 +857,7 @@ async def update_valuelist_board(guild: discord.Guild):
                 current_length += line_len
                 
         if current_chunk:
-            field_title = f"📁 {cat_name} (Part {chunk_index})" if chunk_index > 1 else f"📁 {cat_name}"
+            field_title = f"{header_upper} (Part {chunk_index}):" if chunk_index > 1 else f"{header_upper}:"
             field_val = "\n".join(current_chunk)
             
             if current_char_count + len(field_title) + len(field_val) > 5500 or len(current_embed.fields) >= 25:
@@ -1006,6 +902,7 @@ async def update_valuelist_board(guild: discord.Guild):
 async def periodic_value_list_update():
     for guild_obj in bot.guilds:
         if is_guild_licensed(guild_obj.id):
+            await sync_google_doc_for_guild(guild_obj)
             await update_valuelist_board(guild_obj)
 
 @tasks.loop(minutes=1)
@@ -1291,7 +1188,7 @@ EXPECTED_COMMANDS = [
     "help", "info", "postupdatelog", "say",
     "blacklistroleset", "blacklist",
     "pollchannelset", "setvoterole", "wflchannelset", "lfchannelset",
-    "valuelistchannelset", "valuereference", "vupdate", "orderset",
+    "valuelistchannelset", "doclink", "vupdate", "orderset",
     "tsubchannelsetpub", "tsubchannelsetpriv",
     "tradeimpactroleadd", "tradeimpactroleview",
     "votecreate", "comparevotecreate", "resend",
@@ -1525,9 +1422,9 @@ async def help_cmd(interaction: discord.Interaction):
         name="📊 Values & Market",
         value=(
             "`/value [skin]` — Check a skin's value range, demand, and dual-line history graph.\n"
-            "`/vupdate` — Scan reference channel to sync values and prune unlisted items (`ValueEdits`).\n"
+            "`/doclink [url]` — Link or view the Google Doc used for skin values (`ValueEdits`).\n"
+            "`/vupdate` — Sync skin values from the linked Google Doc and prune unlisted items (`ValueEdits`).\n"
             "`/orderset [categories]` — Set category order left-to-right (bottom-to-top) (`ValueEdits`).\n"
-            "`/valuereference` — Set the reference channel (`ValueEdits`).\n"
             "`/valuelistchannelset` — Set the live value list board channel (`ChannelSet`).\n"
             "`/aliasadd` — Add a custom alias for a skin."
         ),
@@ -1585,8 +1482,9 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
     embed = discord.Embed(
         title=f"🚀 Update {BOT_VERSION}",
         description=(
-            "• Added **Non-Owner Troll Interaction**: non-owners who talk to the bot get baited into an intro and then hit with a random English word.\n"
-            "• Fully updated with all conversational moderation features, durations, unbans, and unmutes."
+            "• Replaced Discord channel value tracking with **Google Docs integration** (`/doclink`).\n"
+            "• Added support for `Skin -- Value [vv] Demand (Tier)` template syntax so moderators can edit values easily in Google Docs.\n"
+            "• Updated `/vupdate` and auto-sync to pull directly from your linked Google Doc."
         ),
         color=discord.Color.green()
     )
@@ -1676,28 +1574,46 @@ async def valuelistchannelset(interaction: discord.Interaction, channel: discord
     await update_valuelist_board(interaction.guild)
     await interaction.followup.send(f"✅ Value list channel set to {channel.mention} and board posted!", ephemeral=True)
 
-@bot.tree.command(name="valuereference", description="Set reference channel")
-async def valuereference(interaction: discord.Interaction, channel: discord.TextChannel):
+@bot.tree.command(name="doclink", description="Set or view the linked Google Doc for skin values")
+async def doclink(interaction: discord.Interaction, url: str = None):
     if not await check_access_predicate(interaction, "ValueEdits"):
         return
-    c.execute("REPLACE INTO valuereference_settings (guild_id, channel_id) VALUES (?, ?)", (interaction.guild.id, channel.id))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Reference channel set to {channel.mention}.", ephemeral=True)
+    
+    eff_id = get_effective_guild_id(interaction.guild.id, "ValueList")
+    if not url:
+        c.execute("SELECT doc_url FROM googledoc_settings WHERE guild_id = ?", (eff_id,))
+        row = c.fetchone()
+        if row and row[0]:
+            await interaction.response.send_message(f"🔗 Current linked Google Doc export URL:\n`{row[0]}`", ephemeral=True)
+        else:
+            await interaction.response.send_message("❌ No Google Doc linked yet. Run `/doclink [url]` with your Google Doc link.", ephemeral=True)
+        return
 
-@bot.tree.command(name="vupdate", description="Scan reference channel, sync values, and prune unlisted items")
+    clean_url = url.strip()
+    match = re.search(r'/d/([a-zA-Z0-9-_]+)', clean_url)
+    if match:
+        doc_id = match.group(1)
+        export_url = f"https://docs.google.com/document/d/{doc_id}/export?format=txt"
+    else:
+        export_url = clean_url
+
+    c.execute("REPLACE INTO googledoc_settings (guild_id, doc_url) VALUES (?, ?)", (eff_id, export_url))
+    conn.commit()
+    await interaction.response.send_message("✅ Google Doc successfully linked! Make sure sharing is set to **'Anyone with the link can view'**, then run `/vupdate`.", ephemeral=True)
+
+@bot.tree.command(name="vupdate", description="Sync skin values from the linked Google Doc and prune unlisted items")
 async def vupdate_cmd(interaction: discord.Interaction):
     if not await check_access_predicate(interaction, "ValueEdits"):
         return
-    c.execute("SELECT channel_id FROM valuereference_settings WHERE guild_id = ?", (interaction.guild.id,))
-    row = c.fetchone()
-    if not row or not row[0]:
-        await interaction.response.send_message("❌ No reference channel set.", ephemeral=True)
-        return
-    channel = interaction.guild.get_channel(row[0])
+
     await interaction.response.defer(ephemeral=True)
-    added, updated, pruned = await scan_reference_channel(interaction.guild, channel)
+    ok, msg, added, updated, pruned = await sync_google_doc_for_guild(interaction.guild)
+    if not ok:
+        await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+        return
+
     await update_valuelist_board(interaction.guild)
-    await interaction.followup.send(f"✅ `/vupdate` complete! Added: {added}, Updated: {updated}, Pruned: {pruned}", ephemeral=True)
+    await interaction.followup.send(f"✅ `/vupdate` Google Doc sync complete! Added: `{added}`, Updated: `{updated}`, Pruned: `{pruned}`", ephemeral=True)
 
 @bot.tree.command(name="orderset", description="Set category order by listing them (left to right = bottom to top)")
 async def orderset(interaction: discord.Interaction, categories: str):
