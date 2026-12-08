@@ -833,6 +833,19 @@ async def update_lf_board(guild: discord.Guild):
     except Exception as e:
         print(f"[ERROR] Updating LF board in {guild.name}: {e}")
 
+def format_discord_bottom_note(raw_note: str) -> str:
+    formatted_lines = []
+    for line in raw_note.splitlines():
+        stripped = line.strip()
+        heading_match = re.match(r'^#{1,3}\s+(.*)$', stripped)
+        if heading_match:
+            title_text = heading_match.group(1).strip()
+            if not (title_text.startswith("**") and title_text.endswith("**")):
+                title_text = f"**{title_text}**"
+            formatted_lines.append(title_text)
+        else:
+            formatted_lines.append(line)
+    return "\n".join(formatted_lines).strip()
 async def update_valuelist_board(guild: discord.Guild):
     eff_id = get_effective_guild_id(guild.id, "ValueList")
     c.execute("SELECT name, set_min, set_max, voted_min, voted_max, demand, category FROM skins WHERE guild_id = ? ORDER BY voted_max DESC", (eff_id,))
@@ -943,7 +956,8 @@ async def update_valuelist_board(guild: discord.Guild):
 
     # Append /v bottom section text at the bottom of the board if present
     if bottom_note:
-        note_chunks = [bottom_note[i:i+1000] for i in range(0, len(bottom_note), 1000)]
+        rendered_note = format_discord_bottom_note(bottom_note)
+        note_chunks = [rendered_note[i:i+1000] for i in range(0, len(rendered_note), 1000)]
         for idx, chunk in enumerate(note_chunks):
             field_name = "📌 Rises / Drops & Updates" if idx == 0 else f"📌 Rises / Drops & Updates (Cont. {idx+1})"
             if current_char_count + len(field_name) + len(chunk) > 5500 or len(current_embed.fields) >= 25:
