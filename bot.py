@@ -19,10 +19,10 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # --- BOT OWNER USER ID (Replace with your actual Discord User ID) ---
-BOT_OWNER_ID = 123456789012345678
+BOT_OWNER_ID = 1485768250963787911
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "DOCTRACKER-4.9.1-EXP"
+BOT_VERSION = "DOCTRACKER-4.9.2-EXP"
 LAST_UPDATE_DATE = "2026-12-07"
 
 intents = discord.Intents.default()
@@ -1985,7 +1985,7 @@ TIME_RANGE_CHOICES = [
 async def value(
     interaction: discord.Interaction,
     skin: str,
-    time: Optional[app_commands.Choice[str]] = None
+    time: app_commands.Choice[str] | None = None
 ):
     await interaction.response.defer(ephemeral=True)
 
