@@ -1957,8 +1957,36 @@ async def aliasadd(interaction: discord.Interaction, skin: str, alias: str):
     conn.commit()
     await interaction.response.send_message(f"✅ Added alias `{clean_alias}` for **{resolved_skin.title()}**.", ephemeral=True)
 
+TIME_RANGE_DAYS = {
+    "24 Hours": 1,
+    "48 Hours": 2,
+    "3 Days": 3,
+    "7 Days": 7,
+    "14 Days": 14,
+    "1 Month": 30,
+    "3 Months": 90,
+    "6 Months": 180,
+    "9 Months": 270,
+    "1 Year": 365,
+}
+
+TIME_RANGE_CHOICES = [
+    app_commands.Choice(name=label, value=label)
+    for label in TIME_RANGE_DAYS
+]
+
+
 @bot.tree.command(name="value", description="Check skin value range, demand, and dual-line historical graph")
-async def value(interaction: discord.Interaction, skin: str):
+@app.commands.describe(
+    skin="Name of the skin to look up",
+    time="Optional time window for the historical graph (default: 60 Days)"
+)
+@app.commands.choices(time=TIME_RANGE_CHOICES)
+async def value(
+    interaction: discord.Interaction,
+    skin: str,
+    time: Optional[app_commands.Choice[str]] = None
+):
     await interaction.response.defer(ephemeral=True)
 
     if not await check_license_predicate(interaction):
@@ -1968,16 +1996,27 @@ async def value(interaction: discord.Interaction, skin: str):
     if ambiguous_list:
         await interaction.followup.send(f"❌ Ambiguous skin match. Did you mean: {', '.join(ambiguous_list)}?", ephemeral=True)
         return
-    
+
     c.execute("SELECT set_min, set_max, voted_min, voted_max, demand FROM skins WHERE guild_id = ? AND name = ?", (eff_id, resolved_skin))
     row = c.fetchone()
     if not row:
         await interaction.followup.send(f"❌ Skin **{skin}** not found.", ephemeral=True)
         return
-    
+
     s_min, s_max, v_min, v_max, demand = row
 
-    c.execute("SELECT date, set_min, set_max, voted_min, voted_max FROM history WHERE guild_id = ? AND name = ? ORDER BY date ASC", (eff_id, resolved_skin))
+    selected_label = time.value if time else "60 Days"
+    lookback_days = TIME_RANGE_DAYS.get(selected_label, 60)
+    cutoff_date_str = (datetime.date.today() - datetime.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+
+    prune_cutoff_str = (datetime.date.today() - datetime.timedelta(days=365)).strftime("%Y-%m-%d")
+    c.execute("DELETE FROM history WHERE guild_id = ? AND date < ?", (eff_id, prune_cutoff_str))
+    conn.commit()
+
+    c.execute(
+        "SELECT date, set_min, set_max, voted_min, voted_max FROM history WHERE guild_id = ? AND name = ? AND date >= ? ORDER BY date ASC",
+        (eff_id, resolved_skin, cutoff_date_str)
+    )
     history_rows = c.fetchall()
 
     file = None
