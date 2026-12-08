@@ -22,7 +22,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "DOCTRACKER-4.9-EXP"
+BOT_VERSION = "DOCTRACKER-4.9.1-EXP"
 LAST_UPDATE_DATE = "2026-12-07"
 
 intents = discord.Intents.default()
@@ -1977,11 +1977,11 @@ TIME_RANGE_CHOICES = [
 
 
 @bot.tree.command(name="value", description="Check skin value range, demand, and dual-line historical graph")
-@app.commands.describe(
+@app_commands.describe(
     skin="Name of the skin to look up",
     time="Optional time window for the historical graph (default: 60 Days)"
 )
-@app.commands.choices(time=TIME_RANGE_CHOICES)
+@app_commands.choices(time=TIME_RANGE_CHOICES)
 async def value(
     interaction: discord.Interaction,
     skin: str,
