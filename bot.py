@@ -22,7 +22,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 BOT_OWNER_ID = 123456789012345678
 
 # --- VERSION TRACKING ---
-BOT_VERSION = "DOCTRACKER-4.8-EXP"
+BOT_VERSION = "DOCTRACKER-4.8.1-EXP"
 LAST_UPDATE_DATE = "2026-12-07"
 
 intents = discord.Intents.default()
@@ -322,7 +322,8 @@ def parse_google_doc_content(content: str) -> list[tuple[str, float, float, floa
       Skin Name -- Value [vv] Demand (Tier)
       e.g. T-Rex -- 120 [vv] 7/8 (S Tier)
       or   Eschaton -- 450 - 525 [vv] 3/8 (S Tier)
-    Also supports optional header lines like "S TIER:" as fallback categories and optional manual overrides like [119.2].
+    Normalizes Google Docs en-dash (–) and em-dash (—) into '--' automatically.
+    Also supports optional header lines like "S TIER:" as fallback categories and manual overrides like [119.2].
     Returns list of tuples: (skin_name, set_min, set_max, override_voted_min, override_voted_max, demand, category)
     """
     lines = [line.strip().lstrip("•-*").strip() for line in content.split('\n') if line.strip()]
@@ -330,15 +331,18 @@ def parse_google_doc_content(content: str) -> list[tuple[str, float, float, floa
     current_category = "Uncategorized"
 
     for line in lines:
+        # Normalize Google Docs auto-formatted dashes (en-dash – and em-dash —) to "--"
+        normalized_line = line.replace("–", "--").replace("—", "--")
+
         # Check for standalone section headers like "S TIER:" or "COLLECTORS TIER"
-        if "--" not in line and len(line) <= 35:
-            header_clean = line.rstrip(":").strip()
+        if "--" not in normalized_line and len(normalized_line) <= 35:
+            header_clean = normalized_line.rstrip(":").strip()
             if header_clean and not any(ch.isdigit() for ch in header_clean):
                 current_category = header_clean.title()
                 continue
 
-        if "--" in line:
-            parts = line.split("--", 1)
+        if "--" in normalized_line:
+            parts = normalized_line.split("--", 1)
             skin_name = parts[0].strip().lower()
             rest = parts[1].strip()
 
@@ -1483,7 +1487,7 @@ async def postupdatelog(interaction: discord.Interaction, channel: discord.TextC
         title=f"🚀 Update {BOT_VERSION}",
         description=(
             "• Replaced Discord channel value tracking with **Google Docs integration** (`/doclink`).\n"
-            "• Added support for `Skin -- Value [vv] Demand (Tier)` template syntax so moderators can edit values easily in Google Docs.\n"
+            "• Added support for `Skin -- Value [vv] Demand (Tier)` template syntax, including automatic normalization for Google Docs en-dashes (`–`) and em-dashes (`—`).\n"
             "• Updated `/vupdate` and auto-sync to pull directly from your linked Google Doc."
         ),
         color=discord.Color.green()
