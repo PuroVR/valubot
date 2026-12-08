@@ -882,7 +882,7 @@ async def update_valuelist_board(guild: discord.Guild):
             categories[cat_name] = []
         set_plain = format_value_plain(s_min, s_max)
         voted_plain = format_value_plain(v_min, v_max)
-        categories[cat_name].append(f"**{name.title()}** -- {set_plain} {voted_plain} {demand}")
+        categories[cat_name].append(f"**{name.title()}** -- (Set: {set_plain} | Voted: {voted_plain}) {demand}")
 
     c.execute("SELECT category, position FROM category_order WHERE guild_id = ?", (eff_id,))
     order_map = {row[0]: row[1] for row in c.fetchall()}
